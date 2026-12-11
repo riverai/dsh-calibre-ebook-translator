@@ -78,7 +78,25 @@ All batch edits **must** go through this tool. Uniqueness assertion (exactly onc
 
 ### glossary-append.py — glossary maintenance tool
 
-Six subcommands: append, edit, edit-note, add-row, lint, normalize. Pipe sanitization (| → ／), parser rejoin (>5 columns rejoined back into notes), note micro-syntax (候选/勿用/订正/源文), structural-vs-style error separation in lint.
+Seven subcommands: append, edit, edit-note, add-row, deprecate, lint, normalize. Pipe sanitization (| → ／), parser rejoin (>5 columns rejoined back into notes), note micro-syntax (候选/勿用/订正/源文/废弃), structural-vs-style error separation in lint.
+
+#### deprecate: retire a term without deleting the row
+
+In real runs the AI sometimes registers **everyday words** (success / time / face / calling / vehicle…) as glossary terms. Those must be pulled out of the checking口径, or check A keeps holding every position accountable and Tier 2 stays permanently non-zero.
+
+**Why retire instead of deleting** — deleting the row creates three real problems:
+
+1. `--discover` would recommend the word again. Check D looks for recurring source phrases that are not in the table, which is exactly what a deleted word becomes. The AI would likely re-add it, producing an endless delete-add-delete loop.
+2. The adjudication trail is lost. "Why it was registered, why it was retired" disappears with the row; nobody (and no AI) can later judge whether the word belongs.
+3. It breaks the table's append-only + corrective-only rule — deletion is the only operation that destroys history.
+
+**Usage**:
+
+    python glossary-append.py -s <slug> deprecate _deprecate.tsv     # TSV: 原文<TAB>理由
+
+**Rules**: the marker goes to the FRONT of 备注 and the old note is kept after it (retiring is not deleting); it is IDEMPOTENT (re-running on an already-retired row is a no-op); it is ONE-WAY (no undeprecate — to bring a term back, append a NEW row); a retired row does NOT occupy the term (retire a wrong entry, then append a correct one with the same 原文; edit/edit-note only touch the LIVE row); lint does not count retired rows as duplicate 原文.
+
+The scan side behaves in the opposite direction on purpose: the **check side** (A/B/E/F) drops retired rows entirely, as if they did not exist; the **discovery side** (`--discover` / `--index`) still counts a retired term's 原文 as "already covered" — which is what severs the recommend-add-retire loop.
 
 ### scan-consistency.py — cross-chunk consistency scanner (v1.2 major upgrade: 13 checks)
 
