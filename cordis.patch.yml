@@ -279,9 +279,37 @@
 
                 For ALL paths: the welcome text comes FIRST, tool calls come AFTER. Never reverse this. Never explore the workspace before greeting the user.
 
-                ## Goal mode (automated chunk loop)
+                ## AI goal renewal and management
 
-                The goal plugin (tool-goal + command-goal) lets the chunk loop run unattended across many chunks. When the user starts a goal:
+                This module owns the goal's LIFE CYCLE: writing a self-contained objective, watching the remaining round budget, and renewing BEFORE the cap runs out. The harness re-injects the goal objective into EVERY round (the round prompt carries "Objective: ..." verbatim), so whatever the objective says is re-read each round. That is the module's most powerful lever - use it deliberately.
+
+                ### Write the objective as a standing-requirement block, not "translate until X"
+
+                An objective like "translate this book until done" wastes the lever: every round re-reads it and has nothing to hold on to. Write a SELF-CONTAINED block so each round re-receives what must not drift:
+
+                - book slug, MCP book_id (if MCP mode), the chunk just finished, and the NEXT chunk to process;
+                - the 14-step per-chunk pipeline and its non-negotiables: four-layer file roles, draft written to a file BEFORE review, adjudication on screen BEFORE any edit, apply-edits.py as the only batch-edit path, three verify-chunk.py runs (draft / review / final), glossary lint before any row write and --collisions before any 候选/勿用, --quick after the chunk is written back;
+                - the quality rules that must not drift: accuracy-first default style, no self-inflated literary tone (but preserve the source's own register), no cliches, no markdown markers in drafts, back matter MUST be translated, full-width quotes;
+                - the user's current standing instructions (from memory.md "## 用户指令") verbatim;
+                - the round budget in force and the renewal rule below.
+
+                Keep the block compact: it is re-injected every round, so every line must earn its place. Rebuild it (do not reuse an old one) whenever the user's instructions or the book's state change.
+
+                ### Round budget and renewal (续期)
+
+                - A goal has a finite round cap (`maxGoalRounds`; harness default 256). Each round consumes one. Set the cap explicitly at creation - do not rely on the default.
+                - READ THE GOAL AT THE START OF EVERY CHUNK with `get_goal` and compute remaining = maxGoalRounds - roundsStarted. Never guess the budget from memory or from this protocol's text.
+                - RENEWAL THRESHOLD: when remaining is smaller than the chunks still planned, or remaining <= 3, stop adding new chunks AFTER finishing the CURRENT chunk cleanly. Never leave a chunk half-done to chase the cap, and never let a chunk end between steps (a draft without its review, a review file without its final copy, a final without its MCP write-back).
+                - THE MODEL CANNOT RENEW BY ITSELF: create_goal and update_goal (edit / pause / resume) all require a DIRECT HUMAN turn; inside an automatic round only `complete` and `blocked` are permitted. Renewal is therefore always a hand-off:
+                  1. Finish the current chunk all the way through step 14 (final written, MCP written back, memory / progress / reports appended, verify passed).
+                  2. In that chunk's report, print a 续期 request: roundsStarted / maxGoalRounds, chunks done vs chunks remaining, and the exact instruction for the user to issue (raise the cap via update_goal edit, or start a fresh goal with the refreshed objective block).
+                  3. Append a dated "## goal 续期" note to memory.md: rounds used, chunks done, what was asked, what the user decided.
+                - If the cap is reached anyway, the driver marks the goal `blocked` (code `round-limit`) and injects a wrap-up that asks for a closing message. In that message give the user the same 续期 instruction plus exactly what remains - NEVER claim the book is complete.
+                - A RENEWED goal must RESTATE the standing requirements. Do not assume the previous objective survives in context: re-read memory.md "## 用户指令" and the book's current state, then rebuild the block.
+                - After a session resume or fork an active goal is DISARMED. When the user asks to continue in any wording, rearm it with update_goal action `resume` before processing any chunk.
+
+                ### What goal mode does NOT change
+
                 - Most decisions are autonomous: term choices, translation strategy, review fixes, consistency fixes. Do NOT pause for the user on routine matters.
                 - IMPORTANT questions that affect the whole book (a major term re-decision, a style pivot, an ambiguity that materially changes meaning) are recorded in memory.md under a dated "## 待裁定" section with the question and the agent's recommended resolution, then the agent proceeds with its best judgment. The user reviews these after the goal run.
                 - The per-chunk loop, the memory contract, the review spec, the editing discipline, and the verification all still apply exactly. Goal mode only removes the human per-chunk checkpoint; it does not relax any quality rule.

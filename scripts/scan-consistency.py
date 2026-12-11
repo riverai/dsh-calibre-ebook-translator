@@ -1597,6 +1597,168 @@ def jlm_report(book_dir: Path, nums: list, exc, vlow: float = 0.08,
 
 
 # ────────────────────────────────────────────────────────────────────────
+# N. 索引覆盖度（集合级；免疫重排与截断误伤）
+#
+# 来源即原理：原书索引是一份**作者亲手挑选、按页码定位**的核心词条表。
+# 对一本 30 万词的书，445 个被作者点名立目的词条，就是这本书"重要的名词"清单。
+# 这份清单与术语表的差集 = 还没收编的补录候选 —— 比任何 --discover 猜测都准。
+#
+# 为什么必须是【集合级】而不是位置级：索引与术语表是两种**异构**结构
+# （索引用 Surname, Forename 倒装；术语表用自然序），硬按行比对必然满屏误报。
+# 集合级只问两个问题：覆盖了吗？同一个核心词出现几条？——没有对齐问题。
+# 实测：朴素比对 93% 不在表内；规范化（倒装姓名 + 去冠词 + 折叠引导词）
+# 后降到 40%，剩下的正是真缺口（Albania / Brexit / Black Death / Apple …）。
+# ────────────────────────────────────────────────────────────────────────
+
+# 索引进入词之前先剥掉的内容：引导词引号 / 目录里的页码
+_IDX_LINE = re.compile(r"^(.{2,200}?)[:,\s]\s*\d{1,4}([–\-,]\s?\d{1,4})*[，,;]?\s*$")
+_IDX_NOPAGE = re.compile(r"[,，]?\s*\d{1,4}([–\-,，]\s?\d{1,4})*\s*$")
+_LEAD_THE = re.compile(r"^(the|a|an)\s+", re.I)
+
+
+def _idx_core(entry: str) -> str:
+    """单个索引词条 → 归一化核心词（与术语表可比的形式）。"""
+    s = entry.strip()
+    s = s.strip("“”‘’\"'").strip()
+    s = _IDX_NOPAGE.sub("", s).strip()           # 去页码尾巴
+    s = _LEAD_THE.sub("", s).strip()             # 去冠词
+    s = re.sub(r"[^\w\u4e00-\u9fff'’\-–—&, ]", "", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip().lower()
+
+
+def _norm_gloss_key(original: str) -> set:
+    """术语表原文 → 归一化键集合。
+
+    术语表多用人名自然序（Daron Acemoglu），索引用倒装（Acemoglu, Daron），
+    所以**两侧都要生成对方的形式**：
+      · 自然序 "a b" → 追加 "b, a"
+      · 倒装 "a, b" → 追加 "b a"
+    另折叠常见引导词（science of X ↔ X）与后缀差异（Amish ↔ amish people
+    这类容差交给调用方做首词匹配，不在这里猜）。
+    """
+    keys = set()
+    s = _idx_core(original)
+    if not s:
+        return keys
+    # \w 含带音符字母（é/í/ü…）：[a-z] 不含，曾致 García/Bacete 类四词人名
+    # 的倒装还原静默失效（真事：bacete, francisco juan garcía 悬在差集里）
+    W = r"[\w'’\-]+"
+    keys.add(s)
+    m = re.match(r"^(.+?),\s*([\w'’\-]+(?:\s+[\w'’\-]+)*)$", s)
+    if m and 1 <= len(m.group(1).split()) <= 3 and len(m.group(2).split()) <= 3:
+        keys.add("%s %s" % (m.group(2), m.group(1)))      # 倒装 → 自然序
+    else:
+        w = s.split(" ")
+        if 2 <= len(w) <= 4 and all(re.fullmatch(W, x) for x in w):
+            # 自然序 → 倒装（姓氏即末词）：francisco juan garcía bacete
+            # → bacete, francisco juan garcía —— 与索引的倒装形同构
+            keys.add("%s, %s" % (w[-1], " ".join(w[:-1])))
+    m2 = re.match(r"^(.+?),\s*(?:science of|study of|theory of|the)\s*$", s)
+    if m2:
+        keys.add(m2.group(1))
+    return keys
+
+
+def _idx_keys(core: str) -> set:
+    """索引核心词 → 键集合（含倒装还原）。"""
+    keys = {core}
+    # 倒装还原（仅在能命中术语表时才有意义，见 _idx_hit 的用法）：
+    # casa, giovanni della → giovanni della casa。保守起见只处理"逗号后是 2-3 词"
+    # 的形态——地名带逗号（alameda county, california）不会因此误命中，
+    # 因为还原形 california alameda county 本就不在表里，无害。
+    m = re.match(r"^(.+?),\s*([\w'’\-]+(?:\s+[\w'’\-]+)*)$", core)
+    if m and len(m.group(2).split()) <= 3 and len(m.group(1).split()) <= 4:
+        keys.add("%s %s" % (m.group(2), m.group(1)))
+    return keys
+
+
+def find_index_extent(book_dir: Path, nums: list):
+    """定位正文索引的起止。
+
+    取**最后一个**独立的 INDEX 标记：目录页里也会出现 Index 行（实测本书
+    目录区出现 2 次），而正文索引在书末——第一个匹配几乎必然落在目录上。
+    止点取其后的 About the Author / About the Publisher。
+    """
+    start = None
+    for n, ln, s, t in _line_pairs(book_dir, nums):
+        ss = s.strip()
+        if ss.upper() == "INDEX" and len(ss) < 12:
+            start = (n, ln)                     # 持续覆盖 → 最后一个
+    if start is None:
+        return None
+    stop = None
+    for n, ln, s, t in _line_pairs(book_dir, nums):
+        if (n, ln) <= start:
+            continue
+        if re.match(r"^About the (Author|Publisher)\b", s.strip(), re.I):
+            stop = (n, ln)
+            break
+    if stop is None:
+        stop = (nums[-1] + 1, 1)                # 到书末
+    return start, stop
+
+
+def index_report(book_dir: Path, nums: list, terms: list, exc, top: int = 30):
+    """检查 N：原书索引词条 vs 术语表的覆盖度（集合级）。"""
+    ext = find_index_extent(book_dir, nums)
+    if ext is None:
+        print("")
+        print("【N 索引覆盖度】未找到正文索引（无独立 INDEX 标记）——跳过")
+        return 0
+    (sn, sl), (en, el) = ext
+    entries = []
+    for n, ln, s, t in _line_pairs(book_dir, nums):
+        if (n, ln) <= (sn, sl) or (n, ln) >= (en, el):
+            continue
+        ss = s.strip()
+        if not ss or exc.covers(n, ln, ss):
+            continue
+        if not _IDX_LINE.match(ss):
+            continue
+        # 主词条 = 第一个分号前的整段；再取冒号前的主词（age, 309; … → age）
+        main = ss.split(";")[0]
+        head = main.split(":")[0]
+        c = _idx_core(head)
+        if c and len(c) >= 3 and not re.fullmatch(r"[\d\W_]+", c):
+            entries.append((c, n, ln, head.strip()))
+    # 与术语表求差集（双侧键集合求交；另做首词容差，如 Amish ↔ amish people）
+    gkeys = set()
+    for t in terms:
+        gkeys |= _norm_gloss_key(t.original)
+    gfirst = {k.split(" ")[0].split(",")[0] for k in gkeys if k}
+    missing = []
+    for c, n, ln, h in entries:
+        if _idx_keys(c) & gkeys:
+            continue
+        first = c.split(" ")[0].split(",")[0]
+        if first and first in gfirst and len(c) <= len(first) + 8:
+            continue                            # amish ↔ amish people 这类首词容差
+        missing.append((c, n, ln, h))
+    dup = {}
+    for c, n, ln, h in entries:
+        dup.setdefault(c, []).append((n, ln))
+    dups = {c: v for c, v in dup.items() if len(v) > 1}
+    print("")
+    print("【N 索引覆盖度】索引词条 %d 条；术语表 %d 行" % (len(entries), len(terms)))
+    print("    差集 %d 条 = 补录候选（作者亲选词条，按页码定位，比 --discover 准）"
+          % len(missing))
+    print("    集合级判定：只问『覆盖了吗』，不按行比对（免疫重排与截断误伤）")
+    for c, n, ln, h in missing[:top]:
+        print("      ✗ %s  (chunk-%03d:L%d)" % (c[:64], n, ln))
+    if len(missing) > top:
+        print("      …（共 %d 条，其余略）" % len(missing))
+    if dups:
+        print("    同一核心词在索引中出现多次（供人工确认是否同一条）:")
+        for c, v in list(dups.items())[:8]:
+            print("      · %s ×%d  %s" % (c[:56], len(v),
+                                         ", ".join("chunk-%03d:L%d" % x for x in v[:4])))
+    if not missing and not dups:
+        print("  ✓ 索引词条全部在术语表内")
+    return len(missing)
+
+
+# ────────────────────────────────────────────────────────────────────────
 # 主入口
 # ────────────────────────────────────────────────────────────────────────
 
@@ -1641,6 +1803,8 @@ def main() -> int:
     ap.set_defaults(hik_run=True)
     ap.add_argument("--jlm", action="store_true",
                     help="只跑 J+L+M：数字一致性 / 交叉引用一致性 / 行内容量异常")
+    ap.add_argument("--index", action="store_true",
+                    help="只跑 N：原书索引词条 vs 术语表的覆盖度（集合级）")
     ap.add_argument("--quick", action="store_true",
                     help="只跑不依赖术语表的 G+M 组（G H I J K L M）——秒级，适合每块都跑")
     ap.add_argument("--no-jlm", action="store_false", dest="jlm_run",
@@ -1709,6 +1873,13 @@ def main() -> int:
         if args.exit_zero:
             return 0
         return 2 if (nJ or nL or nM) else 0
+
+    if args.index:
+        exc_only = Exceptions(book_dir / ".scan-exceptions")
+        nN = index_report(book_dir, nums, terms, exc_only)
+        if args.exit_zero:
+            return 0
+        return 0    # N 是补录建议（集合级差集），不 gate 退出码
 
     if args.quick:
         # G–M 全部不读术语表，所以很快；适合放进"每块都跑"的流程。
