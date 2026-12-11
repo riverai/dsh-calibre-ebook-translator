@@ -20,15 +20,19 @@ glossary-append.py — 术语表追加 / 编辑工具
     # 交互式追加单行
     python glossary-append.py -s storyscience add-row "Jonathan Haidt" "乔纳森·海特" "人名" "001" "心理学家"
 
+    # 废弃一条术语（行保留，备注前追加「废弃:日期 理由」；幂等）
+    python glossary-append.py -s storyscience deprecate _deprecate.tsv
+
 参数：
     -s/--slug    书目 slug（books/<slug>/ 下）
     -r/--root    工作区根目录；缺省为脚本所在目录
-    子命令：append | edit | edit-note | add-row
+    子命令：append | edit | edit-note | add-row | deprecate
 
 编辑清单格式（TSV，制表符分隔，UTF-8，无 BOM）：
     append 模式：  原文\\t译文\\t类别\\t首现块\\t备注
     edit 模式：    原文\\t新译文\\t说明（旧值自动移入备注）
     edit-note 模式：原文\\t新备注\\t说明（旧备注追加→新备注）
+    deprecate 模式：原文\\t理由（备注前追加「废弃:日期 理由」，行保留）
 
 ════════════════════════════════════════════════════════════════════════
 【术语表规范格式】—— 唯一权威定义，务必遵守（lint 子命令可校验）
@@ -48,6 +52,11 @@ glossary-append.py — 术语表追加 / 编辑工具
     勿用:旧译法            废弃译法。出现即报（勿用残留检查）。
     订正:2026-11-11 说明    订正记录。旧值一并留在本行，不删行。
     源文:说明              源文笔误/原书特殊之处（如拼写有误、旧拼）
+    废弃:2026-12-12 理由    整行作废：本行不再参与任何检查，但**行保留**。
+                          用途：把误登记的日常词（success / time / face…）
+                          从检查口径里撤出，同时留下"曾经登记过、为何废弃"
+                          的痕迹，防止下一轮 --discover 又把它推荐回来。
+                          见下方【为什么是废弃而不是删行】。
     自由说明               其余内容按需写，放最后
     · 分隔符统一用【全角分号 ；】。禁止用 ` | `（撑破表格）。
     · 标记词后用【半角冒号 :】。历史写法「勿用：」「候选：」（全角冒号）
@@ -93,7 +102,7 @@ from datetime import date
 from pathlib import Path
 
 ALLOWED_CATEGORIES = {"人名", "地名", "组织", "术语", "物品", "其他"}
-MARKER_WORDS = ("候选", "勿用", "订正", "源文")
+MARKER_WORDS = ("候选", "勿用", "订正", "源文", "废弃")
 
 
 def load_glossary(glossary_path: Path) -> list[str]:
@@ -144,13 +153,42 @@ def make_row(original: str, translation: str, category: str,
         sanitize_cell(note))
 
 
+DEPRECATED_RE = re.compile(r"废弃[:：]")
+
+
+def is_deprecated(note: str) -> bool:
+    """备注里是否带有「废弃:」标记。
+
+    半角/全角冒号都认：全角是历史遗留写法（normalize 会统一成半角），
+    这里放宽是为了不把一条已废弃的旧行误当成在用行。
+    """
+    return bool(DEPRECATED_RE.search(note or ""))
+
+
 def find_row_by_original(lines: list[str], original: str) -> tuple[int, list[str]] | None:
-    """按"原文"列定位行。返回 (行索引, 拆分后的5列) 或 None。"""
+    """按"原文"列定位行。返回 (行索引, 拆分后的5列) 或 None。
+
+    【2026-12-12 改动】跳过已废弃的行——这是 A1 设计（允许废弃后重开同名新行）
+    的必要条件。废弃功能引入后，同一原文可能同时存在一条废弃行 + 一条在用行；
+    若仍返回首个匹配，edit / edit-note / add-row 会全部打到那条**已废弃**的旧行上，
+    等于"改了没人看的行"。故此处只认在用行：edit/edit-note/deprecate 找不到在用行
+    时应报「不存在或已废弃」，由调用方决定是否新开一行。
+    """
+    for i, line in enumerate(lines):
+        cols = parse_row(line)
+        if cols and cols[0] == original and not is_deprecated(cols[4]):
+            return (i, cols)
+    return None
+
+
+def find_any_row_by_original(lines: list[str], original: str) -> list[tuple[int, list[str]]]:
+    """按"原文"列定位**全部**行（含已废弃的）。用于 deprecate 的幂等判定与诊断输出。"""
+    out = []
     for i, line in enumerate(lines):
         cols = parse_row(line)
         if cols and cols[0] == original:
-            return (i, cols)
-    return None
+            out.append((i, cols))
+    return out
 
 
 # ── append 模式 ──
@@ -161,7 +199,9 @@ def cmd_append(glossary_path: Path, tsv_path: Path) -> int:
     existing_originals = set()
     for line in lines:
         cols = parse_row(line)
-        if cols:
+        # 【2026-12-12】已废弃的行不占位：这是 A1 设计（废弃后允许重开同名新行）
+        # 的必要条件。否则一条误登记的日常词被废弃后，同名新行永远加不进来。
+        if cols and not is_deprecated(cols[4]):
             existing_originals.add(cols[0])
 
     raw = tsv_path.read_text(encoding="utf-8-sig")  # 自动去 BOM
@@ -329,6 +369,98 @@ def cmd_add_row(glossary_path: Path, original: str, translation: str,
     return 0
 
 
+# ── deprecate 模式（废弃一条术语；行保留）──
+
+def cmd_deprecate(glossary_path: Path, tsv_path: Path) -> int:
+    """废弃一条术语：往备注列**最前面**追加「废弃:日期 理由」，行本身保留。
+
+    ════════════════════════════════════════════════════════════════════
+    【为什么是废弃而不是删行】——设计决策，2026-12-12
+    ════════════════════════════════════════════════════════════════════
+    触发原因：实际运行中发现 AI 会把**日常词汇**（success / time / face /
+    calling / vehicle …）误登记进术语表。这类词必须从检查口径里撤出，
+    否则 A（位置对位）会逐位置问责、Tier 2 会常年挂着"表与正文不符"。
+
+    若直接**删行**，会产生三个真实问题：
+      1. --discover 会反复推荐它。D 检查的就是"源文反复出现但不在术语表里的
+         短语"——删掉的词正好符合条件，AI 下一轮看到推荐很可能又加回去，
+         形成"删了又加、加了又删"的无限循环。
+      2. 裁定痕迹丢失。"当初为何登记、为何废弃"随行一起消失；以后再看到
+         同一个词，无人（也无 AI）能判断该不该入表。
+      3. 违背本表 append-only + corrective-only 的硬规则——删行是唯一会
+         破坏历史的操作。
+
+    故采用【废弃】：行保留（历史可追溯）+ 备注加标记（语义明确）+
+    扫描端跳过（不产噪音）+ --discover 排除（不会反复推荐）。
+
+    【A1 设计：废弃后允许重开同名新行】
+    废弃只作废"这一行"，不占该原文的位置。废弃旧行后可以用 append 加一条
+    同名新行（新的译文/类别/首现块）。这同时覆盖两种真实场景：
+      · 误登记的日常词 → 废弃后**不再**加新行（保持撤出）
+      · 登记错了的真术语 → 废弃旧行 + 加一条正确的新行
+    实现上：find_row_by_original 跳过废弃行，cmd_append 的重名检查也跳过。
+
+    【B1 设计：单向，不可撤销】
+    只允许追加「废弃:」，不提供 undeprecate。要恢复就在备注里追加
+    「恢复:DATE 理由」，并由人工把「废弃:」标记删掉——保持 append-only 精神，
+    避免"悄悄复活"一条已裁定废弃的术语。
+
+    【幂等】对已废弃的行重复调用 → 跳过，不重复追加标记、不改文件。
+    ════════════════════════════════════════════════════════════════════
+    """
+    lines = load_glossary(glossary_path)
+    raw = tsv_path.read_text(encoding="utf-8-sig")
+
+    # 先整体读完再改，避免半途失败留下半成品（与 cmd_edit 同风格）
+    requests = []
+    for raw_line in raw.splitlines():
+        raw_line = raw_line.rstrip("\r")
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        parts = raw_line.split("\t")
+        if len(parts) < 1:
+            continue
+        original = parts[0].strip()
+        reason = parts[1].strip().rstrip("\r") if len(parts) > 1 else ""
+        if not original:
+            continue
+        requests.append((original, reason))
+
+    n_done = 0
+    n_already = 0
+    n_missing = 0
+    for original, reason in requests:
+        rows = find_any_row_by_original(lines, original)
+        if not rows:
+            print(f"  [未找到] 原文「{original}」不在术语表中")
+            n_missing += 1
+            continue
+        # 定位**在用**行；A1 允许同名新行，所以可能同时存在废弃行 + 在用行，
+        # 此时只废弃在用行（废弃行已经废弃过，幂等跳过）。
+        live = [(i, c) for i, c in rows if not is_deprecated(c[4])]
+        if not live:
+            print(f"  [已废弃] 原文「{original}」的所有行都带废弃标记，跳过（幂等）")
+            n_already += 1
+            continue
+        for idx, cols in live:
+            old_note = cols[4]
+            marker = "废弃:%s %s" % (date.today().isoformat(), reason or "误登记，撤出检查口径")
+            # 标记放在备注【最前面】：读者一眼看到本行已作废，不必读完整条备注。
+            # 旧备注原样留在后面——它可能含候选/勿用/订正记录，废弃不等于删除历史。
+            new_note = f"{marker}；{old_note}" if old_note else marker
+            lines[idx] = make_row(cols[0], cols[1], cols[2], cols[3], new_note)
+            print(f"  [废弃] {original}（译文「{cols[1]}」，行保留）")
+            print(f"         备注更新: {new_note[:90]}…")
+            n_done += 1
+
+    if n_done:
+        save_glossary(glossary_path, lines)
+        print(f"\n已废弃 {n_done} 行；已处于废弃状态 {n_already} 行；未找到 {n_missing} 行。")
+        return 0
+    print(f"\n无改动（已废弃 {n_already} 行，未找到 {n_missing} 行）。")
+    return 1 if n_missing else 0
+
+
 # ── lint / normalize 模式 ──
 
 def split_row_raw(line: str):
@@ -389,6 +521,7 @@ def lint_glossary(glossary_path: Path) -> int:
     """只读校验：列数、类别、首现块、备注微语法、原文重复。"""
     lines = load_glossary(glossary_path)
     n_data = 0
+    n_dep = 0          # 【2026-12-12】已废弃行：只统计，不参与重名判定
     n_err = 0          # 结构性错误：会造成数据丢失/解析失败
     n_warn = 0         # 风格警告：不合规范但无结构风险
     problems = []
@@ -421,6 +554,11 @@ def lint_glossary(glossary_path: Path) -> int:
         for p in note_problems(note):
             n_warn += 1
             problems.append("[警告] L%-4d %s（原文 %s）" % (i, p, original))
+        # 【2026-12-12】已废弃行不参与"原文重复"判定：A1 设计允许"废弃旧行 +
+        # 在用新行"同名共存，若照样报重复，A1 就成了"lint 永远红"的陷阱。
+        if is_deprecated(note):
+            n_dep += 1
+            continue
         if original in seen:
             n_warn += 1
             problems.append("[警告] L%-4d 原文「%s」重复（首次见 L%d）"
@@ -429,7 +567,7 @@ def lint_glossary(glossary_path: Path) -> int:
             seen[original] = i
 
     print("===== 术语表 lint ｜ %s =====" % glossary_path.parent.name)
-    print("数据行 %d 行" % n_data)
+    print("数据行 %d 行%s" % (n_data, ("（其中已废弃 %d 行）" % n_dep) if n_dep else ""))
     print("  结构性错误（必须修）: %d" % n_err)
     print("  风格警告（应逐步收敛）: %d" % n_warn)
     if problems:
@@ -516,7 +654,7 @@ def main() -> int:
     ap.add_argument("-r", "--root", default=None, help="工作区根目录")
     ap.add_argument("command",
                     choices=["append", "edit", "edit-note", "add-row",
-                             "lint", "normalize"],
+                             "deprecate", "lint", "normalize"],
                     help="子命令（lint/normalize 不需要 TSV）")
     ap.add_argument("file_or_args", nargs="*",
                     help="TSV 文件路径（append/edit/edit-note）或 5 个参数（add-row）")
@@ -552,6 +690,8 @@ def main() -> int:
             return cmd_edit(glossary_path, tsv_path)
         elif args.command == "edit-note":
             return cmd_edit_note(glossary_path, tsv_path)
+        elif args.command == "deprecate":
+            return cmd_deprecate(glossary_path, tsv_path)
     return 0
 
 

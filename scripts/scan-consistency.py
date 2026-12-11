@@ -224,6 +224,27 @@ COMMON_WORDS = {
 # glossary.md 解析
 # ────────────────────────────────────────────────────────────────────────
 
+# 【2026-12-12 新增】备注里的「废弃:」标记。
+#
+# 触发原因：实际运行中发现 AI 会把日常词汇（success / time / face / calling /
+# vehicle …）误登记进术语表。这类词留在表里，A 会逐位置问责、Tier 2 会常年挂着
+# "表与正文不符"。撤出它们的正确做法是**废弃**而不是删行——详见
+# glossary-append.py 里 cmd_deprecate 的设计说明（删行会让 --discover 反复推荐、
+# 丢失裁定痕迹、违背 append-only）。
+#
+# 本脚本要做两件**方向相反**的事，必须分清：
+#   · 检查端（A/B/E/F/N 的对位与冲突）→ 废弃行【整体剔除】，等同于不存在。
+#   · 发现端（D 的 --discover、N 的索引覆盖度）→ 废弃行的原文【仍算"已收录"】，
+#     否则一个被明确裁定"不该入表"的词会一轮轮被推荐回来，废弃就白做了。
+# 因此 parse_glossary 返回在用行，另有一个 parse_deprecated_originals 只取原文。
+DEPRECATED_RE = re.compile(r"废弃[:：]")
+
+
+def is_deprecated(note: str) -> bool:
+    """备注是否带「废弃:」标记（半角/全角冒号都认——全角是历史遗留写法）。"""
+    return bool(DEPRECATED_RE.search(note or ""))
+
+
 def _glossary_rows(glossary_path: Path):
     """逐行产出 (原文, 译文, 类别, 首现块, 备注)。
 
@@ -306,7 +327,28 @@ class Term:
 
 
 def parse_glossary(glossary_path: Path) -> list:
-    return [Term(*r) for r in _glossary_rows(glossary_path)]
+    """在用术语（A/B/E/F/N 的对位与冲突都用它）。
+
+    【2026-12-12】备注带「废弃:」的行在此**整体剔除**——等同不存在。
+    废弃是"撤出检查口径"而非"删除"，所以行还在文件里，只是这里不读它。
+    """
+    return [Term(*r) for r in _glossary_rows(glossary_path)
+            if not is_deprecated(r[4])]
+
+
+def parse_deprecated_originals(glossary_path: Path) -> set:
+    """已废弃术语的**原文**集合（只给发现端用）。
+
+    【2026-12-12】为什么发现端不能跟着剔除：--discover 的职责是"找源文反复出现
+    但不在术语表里的短语"，而一个被明确裁定"不该入表"的日常词正好符合这个描述。
+    若不在这里把废弃词的原文算作"已收录"，它会一轮轮被推荐回来，AI 很可能
+    又把它加回去——废弃就白做了。同理 N（索引覆盖度）的差集也会反复点名它。
+    """
+    out = set()
+    for original, _approved, _cat, _first, note in _glossary_rows(glossary_path):
+        if is_deprecated(note) and original:
+            out.add(original)
+    return out
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -754,8 +796,17 @@ def normalize_phrase(p: str) -> str:
     return re.sub(r"\s+", " ", p).strip()
 
 
-def do_discover(book_dir: Path, chunk_nums: list, terms: list, min_count: int, top: int):
+def do_discover(book_dir: Path, chunk_nums: list, terms: list, min_count: int, top: int,
+                deprecated_originals: set = None):
+    """D 术语发现：源文反复出现但不在术语表里的短语。
+
+    【2026-12-12】新增 deprecated_originals：已废弃术语的原文也计入 glossed
+    （"已收录"）。否则一个被明确裁定"不该入表"的日常词会一轮轮被推荐回来，
+    废弃就白做了。见 parse_deprecated_originals 的说明。
+    """
     glossed = {normalize_phrase(t.original) for t in terms}
+    if deprecated_originals:
+        glossed |= {normalize_phrase(o) for o in deprecated_originals if o}
     counts, chunks_seen, example = {}, {}, {}
     for n in chunk_nums:
         f = book_dir / "chunks" / ("chunk-%03d.txt" % n)
@@ -1699,8 +1750,14 @@ def find_index_extent(book_dir: Path, nums: list):
     return start, stop
 
 
-def index_report(book_dir: Path, nums: list, terms: list, exc, top: int = 30):
-    """检查 N：原书索引词条 vs 术语表的覆盖度（集合级）。"""
+def index_report(book_dir: Path, nums: list, terms: list, exc, top: int = 30,
+                 deprecated_originals: set = None):
+    """检查 N：原书索引词条 vs 术语表的覆盖度（集合级）。
+
+    【2026-12-12】新增 deprecated_originals：已废弃术语的原文也计入 gkeys
+    （"已覆盖"），与 --discover 同理——否则一个被明确裁定"不该入表"的词会
+    永远挂在差集里当"补录候选"，废弃就白做了。
+    """
     ext = find_index_extent(book_dir, nums)
     if ext is None:
         print("")
@@ -1726,6 +1783,9 @@ def index_report(book_dir: Path, nums: list, terms: list, exc, top: int = 30):
     gkeys = set()
     for t in terms:
         gkeys |= _norm_gloss_key(t.original)
+    # 【2026-12-12】已废弃术语的原文也算"已覆盖"（见函数 docstring）
+    for original in (deprecated_originals or ()):
+        gkeys |= _norm_gloss_key(original)
     gfirst = {k.split(" ")[0].split(",")[0] for k in gkeys if k}
     missing = []
     for c, n, ln, h in entries:
@@ -1829,11 +1889,16 @@ def main() -> int:
         return 1
 
     terms = parse_glossary(book_dir / "glossary.md")
+    # 【2026-12-12】已废弃术语的原文集合：只给发现端（--discover / --index）用，
+    # 让它们把废弃词算作"已收录"，避免一个被裁定"不该入表"的日常词被反复推荐回来。
+    # 检查端用的是上面的 terms（已剔除废弃行），两者方向相反，缺一不可。
+    deprecated_originals = parse_deprecated_originals(book_dir / "glossary.md")
     if args.term:
         want = {x.strip().lower() for x in args.term.split(",") if x.strip()}
         terms = [t for t in terms if t.original.lower() in want]
         if not terms:
-            print("错误: --term 指定的术语在 glossary.md 中找不到")
+            print("错误: --term 指定的术语在 glossary.md 中找不到"
+                  "（若是已废弃的术语，请先确认是否真的要用它）")
             return 1
 
     chunks_dir = book_dir / "chunks"
@@ -1876,7 +1941,8 @@ def main() -> int:
 
     if args.index:
         exc_only = Exceptions(book_dir / ".scan-exceptions")
-        nN = index_report(book_dir, nums, terms, exc_only)
+        nN = index_report(book_dir, nums, terms, exc_only,
+                          deprecated_originals=deprecated_originals)
         if args.exit_zero:
             return 0
         return 0    # N 是补录建议（集合级差集），不 gate 退出码
@@ -1899,8 +1965,12 @@ def main() -> int:
 
     if args.discover:
         print("发现模式：chunk-%03d..chunk-%03d，最小出现 %d 次" % (lo, hi, args.discover_min))
-        rows = do_discover(book_dir, nums, terms, args.discover_min, args.discover_top)
-        print("glossary.md 已收录 %d 条术语\n" % len(terms))
+        rows = do_discover(book_dir, nums, terms, args.discover_min, args.discover_top,
+                           deprecated_originals=deprecated_originals)
+        print("glossary.md 已收录 %d 条术语%s\n"
+              % (len(terms),
+                 ("（另有 %d 条已废弃，不计入推荐）" % len(deprecated_originals))
+                 if deprecated_originals else ""))
         print("出现次数  跨块数  英文短语                            首现")
         print("-" * 78)
         for c, nc, ph, (cn, cl) in rows:
@@ -1919,8 +1989,11 @@ def main() -> int:
     n_specific = sum(1 for t in terms if t.specific)
     print("===== %s ｜ chunk-%03d..chunk-%03d ｜ 译文来源: %s ====="
           % (args.slug, lo, hi, args.stage))
-    print("glossary.md: %d 条术语（其中高辨识度 %d 条可进一层问责）%s"
-          % (len(terms), n_specific, "；--term 过滤生效" if args.term else ""))
+    print("glossary.md: %d 条术语（其中高辨识度 %d 条可进一层问责）%s%s"
+          % (len(terms), n_specific,
+             "；--term 过滤生效" if args.term else "",
+             ("；另有 %d 条已废弃（不参与检查）" % len(deprecated_originals))
+             if deprecated_originals else ""))
     if exc.count:
         print("例外登记: %d 条（books/%s/.scan-exceptions）" % (exc.count, args.slug))
     print("提醒词: %s" % ("%d 个（命中仅为提示，非判定）" % len(watch_words)
