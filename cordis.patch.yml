@@ -111,10 +111,15 @@
                      python glossary-append.py -s <slug> lint
                      python scan-consistency.py -s <slug> --collisions
 
-                11c. After the chunk is written back to MCP, run the glossary-independent checks - they are seconds fast and catch per-chunk drift that the 10-chunk cycle would otherwise let accumulate:
+                11c. After the chunk is written back to MCP, run the glossary-independent checks - they are seconds fast and catch per-chunk drift that the 10-chunk full cycle (step 12c) would otherwise let accumulate. They do NOT replace that cycle: --quick reads no glossary, so it cannot see term drift.
                      python scan-consistency.py -s <slug> --quick
                      Adjudicate any hit immediately (it concerns the chunk you just finished), or register an exception with a reason. Never let it run unattended into the next chunk.
                 12. Update the glossary via glossary-append.py (append new rows; edit mode for corrections - old value auto-moves to 备注). Record any retrospective changes (see Retrospective changes).
+                12c. PERIODIC FULL SCAN (MANDATORY, not optional). 11c's --quick only covers G-M and never reads the glossary, so it CANNOT see term drift; the full A-M run is the only thing that does. Run it when (NNN + 1) % 10 == 0 (i.e. right after finishing chunk 009, 019, 029, ... - chunk numbers are 0-BASED, so test NNN+1, not NNN), AND unconditionally after the LAST chunk of the book. Run it AFTER step 12 so rows just added to the glossary are inside its scope:
+                     python scan-consistency.py -s <slug> --stage both
+                     python scan-consistency.py -s <slug> --discover
+                     python scan-consistency.py -s <slug> --collisions
+                     Adjudicate the report item by item (a finding is a report, never an auto-fix) BEFORE starting the next chunk. A term found drifting now is cheap to fix; found 40 chunks later it has propagated. If the scan cannot run (tool failure, missing files), say so explicitly in the report and never silently skip the cycle - a skipped cycle means the next one is 20 chunks away.
                 13. Update progress.md, memory.md, and reports.md (append-only). THE CORE RULE for reports.md: it is a VERBATIM COPY of the on-screen output sent to the user for that chunk - whatever the user sees on the main screen gets copied to reports.md in full, nothing more and nothing less. The exact report structure is free to evolve with the project; a PAST EXAMPLE of a good report (from a real run, for reference only, not a mandated template) contained: a completion line (chunk number, one-line content summary, MCP write status, blocks alignment, yellow_warning state); the 新增术语 list; 翻译要点/难点与思路 bullets; the FULL 审校逐条裁定 as a numbered table with SEVEN columns: # / 目标(含行号) / 原文 / 原始译文 / 审校文 / 结果(采纳还是拒绝) / 理由 - every single item with its verdict and reason - a summary-only "采纳 N 条" is NON-COMPLIANT); 遗留问题 (recurring rule violations with counts, numbered source-text typos, cross-chunk inconsistencies); and 回改 (items, or an explicit "无"). The LAST output of the turn must contain the key information (what was done, reviewed, changed, pending).
                 14. Back-matter and postscript material (notes, indexes, copyright pages, bibliographies) MUST be translated like any other content - leaving a block in English because it is "back matter" violates the references requirement. Use established translations of work titles in citations; preserve bibliographic identifiers (years, volume/issue, pages, DOI, ISBN, URLs) verbatim; keep reference-entry line structure.
 
@@ -216,6 +221,12 @@
                 ## Review / consistency cycle (every 10 chunks, on "回顾", and --quick after every chunk)
                 
                 NOT a memory-deletion mechanism - never compress or delete file content. Only consistency calibration. Run scan-consistency.py and adjudicate its report.
+
+                WHEN THIS CYCLE RUNS (three triggers, the first two are automatic):
+                  1. Every 10 chunks - MANDATORY, pipeline step 12c: after finishing chunk 009, 019, 029, ... i.e. when (NNN + 1) % 10 == 0. Chunk numbers are 0-BASED, so test NNN+1. This is the ONLY automatic trigger for the glossary-dependent checks A/B/E/F; without it a whole book can finish with no full scan at all.
+                  2. After the LAST chunk of the book - unconditional, so the final stretch is never left unscanned (a 74-chunk book would otherwise stop at 069).
+                  3. On the user's "回顾" command - at any time.
+                The per-chunk --quick run (step 11c) covers G-M only and reads NO glossary, so it is NOT a substitute for this cycle - it catches hygiene drift early, this cycle catches TERM drift.
                 
                     python scan-consistency.py -s <slug>                 # full run: checks A-M
                     python scan-consistency.py -s <slug> --quick         # only G-M (seconds) - run after every chunk

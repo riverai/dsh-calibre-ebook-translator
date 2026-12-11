@@ -147,7 +147,11 @@ v1.2 adds seven **glossary-independent** checks (G-M) that compare source and tr
 
 **Exceptions**: `.scan-exceptions` file, three granularities plus a pipe form: `NNN:L 原文 理由` / `NNN 原文 理由` / `* 原文 理由` / `NNN:L | 原文含空格时 | 理由`. Apply to A/B/E and G-M alike. Register ONLY adjudicated legitimate deviations. Do NOT register a book-wide exception for an everyday-sense word — leave it in Tier 2.
 
-**`--quick` mode**: runs only G-M (seconds), can run **after every chunk** — drift is caught at the chunk where it happens, not accumulated to the next 10-chunk cycle.
+**`--quick` mode**: runs only G-M (seconds), can run **after every chunk** — drift is caught at the chunk where it happens. **But it reads no glossary, so it cannot see term drift**: checks A (positional), B (deprecated residue), E (review/final divergence) and F (candidate conflicts) all depend on the table and require a full run.
+
+**Periodic full scan (v1.4 fix)**: pipeline step 12c makes it mandatory — every 10 chunks (`(NNN+1) % 10 == 0`, i.e. right after 009, 019, 029, ...) **and unconditionally after the LAST chunk of the book**, run the full A–M scan (`--stage both` + `--discover` + `--collisions`) and adjudicate item by item before starting the next chunk.
+
+This requirement was lost in an earlier whole-section replacement, leaving only the "every 10 chunks" wording in a section heading — so an entire book could finish with no full scan at all, and A is precisely the main defence against term drift. The current design guards three things: the trigger lives in the pipeline steps (not only in a section description), the 0-based arithmetic is spelled out with its reason (so it is not later "corrected" back to the off-by-one `NNN % 10`), and the last chunk always triggers it (a 74-chunk book would otherwise stop at 069, leaving 070–073 unscanned).
 
 **Core discipline — never loosen the matcher**: when a check produces false positives, the correct response is to **keep the matcher strict and register an explicit exception**. Relaxing the rule (adding candidates, accepting composites) buys quiet at the price of PERMANENT BLINDNESS — a missed drift never announces itself. This has happened twice in this project already.
 
