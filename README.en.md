@@ -4,12 +4,47 @@ English | [中文](README.md)
 
 > Adapting the Calibre Ebook Translator plugin to a modern agent workflow.
 
+**This is a high-precision AI translation workflow, built for book translation.** It does not aim for a fast first draft — it treats a whole book as a long-running consistency project: a cross-session glossary and memory, three verification passes per chunk, cross-chunk consistency scans, independent review and process auditing all exist so that the hundredth chunk is as sound as the first.
+
 This project evolved from a blog prompt (2023 edition) into a full agent workflow, refined through 74 chunks of real book translation. What started as a simple translation prompt is now a complete chunked whole-book translation system.
 
 - **Blog**: https://www.yayaus.com/2025/02/11/calibre%E6%8F%92%E4%BB%B6ebook-translator%E6%8F%92%E4%BB%B6%E7%9A%84%E6%8F%90%E7%A4%BA%E8%AF%8D%E5%88%86%E4%BA%AB.html
 - **GitHub**: https://github.com/riverai/dsh-calibre-ebook-translator
 
 The Calibre Ebook Translator plugin has no MCP support, so early versions required manual copy-paste. A feature request was submitted to the Ebook Translator project but has not been adopted. This plugin now reads and writes chunks directly through a companion MCP server — no more manual pasting.
+
+## What is this
+
+A custom Agent mode for DeepSeek Harness (dsh 0.2.x): chunked whole-book translation with cross-session persistent glossary and memory capsule, independent review subagent, consistency scanning, and scripted verification. Designed for long-form translation fed by Calibre's chunk-by-chunk segmentation.
+
+### Design stance: autonomous, but not out of control
+
+One of this project's defining features is that the AI agent **translates, decides and advances on its own** — an entire book can run unattended (see Goal mode below). But autonomy is not licence: a human can **step in at any moment** — inspect progress, audit the process, give new instructions, or overrule a decision.
+
+**The relationship between the AI and the human is relatively equal.** It is neither "human commands, AI executes" nor "AI decides, human rubber-stamps". It is closer to two colleagues: the AI does most of the driving and owns its judgements, while the human steps in at the critical points to correct course and supply intent. The AI's judgements are written to reports.md for review; the human's instructions are written to memory.md and become standing constraints. Both directions leave a trail — each can see what the other did and why.
+
+**Precisely because the AI's authority is large, the process must be audited again and again.** Large authority means it decides term renderings, adjudicates review findings, judges whether a retrospective change is warranted, and decides when to move to the next chunk — all things it should do, but also a great many opportunities to "improvise". That is the single reason the protocol carries checks that look tedious (three verify runs per chunk, cross-chunk consistency scans, the hash ledger, the landed check, protocol lint): **observability for high authority**. Every one of them traces back to a real incident where the AI did, in fact, improvise.
+
+**Translation can be paused and resumed at any time.** All state lives in files (`progress.md`, `memory.md`, `glossary.md`, `hashes.tsv`, the four-layer translation directories), not in the conversation context, so stopping at any moment loses nothing and the next session simply continues. **You can also swap models mid-book** — run a strong model over the first few dozen chunks to calibrate terminology, then switch to a cheaper one for volume, or switch back for a hard chunk. The book's state is the files, not some model's memory.
+
+## Prerequisites (Calibre + chunking)
+
+1. Install [Calibre](https://calibre-ebook.com/).
+2. Install the Ebook Translator plugin for Calibre (search "Ebook Translator" in Calibre's plugin marketplace).
+3. Open the book you want to translate in Calibre, click the Ebook Translator plugin's translate button — **you don't need to wait for it to finish translating**. You just need it to segment the book into chunks. A merge length of around **6000 tokens** is recommended.
+4. Once chunking is done, you can close the plugin and Calibre — subsequent translation is handled by this workflow through MCP.
+
+## Installing this plugin
+
+    dsh plugin --profile web add github:riverai/dsh-calibre-ebook-translator
+
+Or install locally:
+
+    dsh plugin --profile web add file:<full path to this directory>
+
+Restart `dsh web` afterwards. The mode selector will show "书籍翻译模式" (Book Translation Mode).
+
+**This plugin also depends on a companion MCP server** (required) — see the next section.
 
 ## Companion MCP (required)
 
@@ -36,41 +71,6 @@ This plugin replaces it with a **file pipeline**:
 **Why this matters — models "beautify the world"**: this pipeline does not only guard against technical errors; it guards against a *directional* kind of hallucination. AI models tend to make text read smoother, more consistent and more "correct" — so when the source contains something that clashes with what the model expects (a passage that looks redundant, an awkward construction, an implausible claim, two statements that contradict each other), it will **silently delete or smooth it over** at any of three points: saving the source, generating the translation, or writing the final back. And that content is exactly the author's real expression. Traditional MCP calls read the text into the conversation and write it back out of the conversation, giving the model two chances to "tidy up" while re-narrating it; the file pipeline keeps the text out of the model context entirely, so there is no opportunity. The independent review is the second line of defence (it too reads files, not conversation text) — only the two together keep this kind of silent distortion down.
 
 If you prefer not to use MCP, manual mode (paste chunk source text by hand) is also available, but you lose the file pipeline's anti-hallucination guarantees and automatic read/write capability.
-
-## What is this
-
-A custom Agent mode for DeepSeek Harness (dsh 0.2.x): chunked whole-book translation with cross-session persistent glossary and memory capsule, independent review subagent, consistency scanning, and scripted verification. Designed for long-form translation fed by Calibre's chunk-by-chunk segmentation.
-
-### Design stance: autonomous, but not out of control
-
-One of this project's defining features is that the AI agent **translates, decides and advances on its own** — an entire book can run unattended (see Goal mode below). But autonomy is not licence: a human can **step in at any moment** — inspect progress, audit the process, give new instructions, or overrule a decision.
-
-**The relationship between the AI and the human is relatively equal.** It is neither "human commands, AI executes" nor "AI decides, human rubber-stamps". It is closer to two colleagues: the AI does most of the driving and owns its judgements, while the human steps in at the critical points to correct course and supply intent. The AI's judgements are written to reports.md for review; the human's instructions are written to memory.md and become standing constraints. Both directions leave a trail — each can see what the other did and why.
-
-**Precisely because the AI's authority is large, the process must be audited again and again.** Large authority means it decides term renderings, adjudicates review findings, judges whether a retrospective change is warranted, and decides when to move to the next chunk — all things it should do, but also a great many opportunities to "improvise". That is the single reason the protocol carries checks that look tedious (three verify runs per chunk, cross-chunk consistency scans, the hash ledger, the landed check, protocol lint): **observability for high authority**. Every one of them traces back to a real incident where the AI did, in fact, improvise.
-
-**Translation can be paused and resumed at any time.** All state lives in files (`progress.md`, `memory.md`, `glossary.md`, `hashes.tsv`, the four-layer translation directories), not in the conversation context, so stopping at any moment loses nothing and the next session simply continues. **You can also swap models mid-book** — run a strong model over the first few dozen chunks to calibrate terminology, then switch to a cheaper one for volume, or switch back for a hard chunk. The book's state is the files, not some model's memory.
-
-## Prerequisites (Calibre + chunking)
-
-1. Install [Calibre](https://calibre-ebook.com/).
-2. Install the Ebook Translator plugin for Calibre (search "Ebook Translator" in Calibre's plugin marketplace).
-3. Open the book you want to translate in Calibre, click the Ebook Translator plugin's translate button — **you don't need to wait for it to finish translating**. You just need it to segment the book into chunks. A merge length of around **6000 tokens** is recommended.
-4. Once chunking is done, you can close the plugin and Calibre — subsequent translation is handled by this workflow through MCP.
-
-## Installation
-
-**Step 1: Install the companion MCP** (follow the instructions at https://github.com/riverai/MCP-for-Calibre-Ebook-Translator), ensuring the server is named `calibre-ebook-trans`.
-
-**Step 2: Install this plugin**
-
-    dsh plugin --profile web add github:riverai/dsh-calibre-ebook-translator
-
-Or install locally:
-
-    dsh plugin --profile web add file:<full path to this directory>
-
-**Step 3**: Restart `dsh web`. The mode selector will show "书籍翻译模式" (Book Translation Mode).
 
 ## Usage
 
