@@ -62,6 +62,58 @@ Or install locally:
 
 **Step 3**: Restart `dsh web`. The mode selector will show "书籍翻译模式" (Book Translation Mode).
 
+## Usage
+
+### Default translation style
+
+If you don't specify a style, the workflow uses a built-in default prioritizing **accuracy**: faithful retention of content, structure, punctuation; modern standard written language; no self-inflated literary tone but preserving the source's own register; no clichés (meaning exhaustion + semantic drift); technical terms annotated with original English on first occurrence. User-specified styles take priority and are written to memory immediately.
+
+### Starting a translation
+
+    开新书 <book-name>  your style preferences, or leave blank for built-in defaults
+
+### Run one test chunk first (the AI proactively recommends this)
+
+The AI will suggest at session start: run one chunk manually to calibrate, then switch to goal mode. Observe whether the AI correctly uses the full pipeline. If correct, proceed to goal mode.
+
+### Goal mode (AI-initiated)
+
+The AI will proactively ask whether to enter goal mode (or manually `/goal`). Most decisions are autonomous; important questions go to `## 待裁定` for post-run adjudication. All quality rules apply unchanged.
+
+### Periodic checks (every ~30 chunks)
+
+Check whether the AI is still following the 14-step pipeline, outputting adjudications on screen, and running scripts 3x per chunk. Correct drift in the conversation — instructions are written to memory.
+
+### Everything you say is remembered
+
+Instructions in the conversation are written to the memory file and take priority over the AI's autonomous judgment.
+
+### Memory, glossary, translation flow, review, retrospective changes
+
+- The agent reads memory.md, glossary.md, progress.md before each chunk.
+- Draft → review → precision edit → copy to final → write back to MCP (file pipeline, zero hallucination).
+- On-screen output (term decisions, highlights, difficulties, adjudications, open issues) is copied verbatim to reports.md.
+- Review subagent reads the draft (never the final), gets file paths + style notes + checklist, returns numbered issues; adjudication is a seven-column table output before any edit.
+- Retrospective changes (回改) are recorded in memory; ripple warning scans for affected chunks.
+
+### Review serialization (hard rule, new in v1.8)
+
+**At most ONE review subagent may exist at any moment.** This is a hard cap, not a preference — it comes from a real incident: during the oz translation the main agent dispatched **30 review subagents for a single chunk** and got dozens of results back, unusable, and an enormous waste of tokens and time.
+
+- **Check before every dispatch**: call `list_agents` (scope: children) first. If any child is `running`, do NOT dispatch — wait. Completion arrives as a notification; do not poll, and never "fire a few more in the meantime".
+- **Sequential, never parallel**: a new review — a different chunk, a split half, or a follow-up on the same chunk — may only start after the previous one has finished and returned. Never put two `subagent` calls in the same message, and never use `run_in_background: true` to overlap them.
+- **The split rule is sequential too**: "split into two" means first half, wait, then second half — never both at once. A split is a fallback for a FAILED call, not a speed-up technique.
+- **Same-chunk follow-ups obey the same rule**: wait for the previous one to end, then dispatch ONE new subagent.
+- **Put all correction requests into one brief**: if you already know what needs a second look, state all of it in the SAME review task. If a follow-up is genuinely unavoidable, wait for the first to finish, then dispatch one new task that says explicitly "**this is a CONTINUING review of chunk NNN, not a fresh full review**" and lists exactly what to re-check.
+- **A follow-up IS allowed and sometimes valuable**: the same run showed that a follow-up review can be genuinely useful when the main agent is not satisfied with the first result. The rule constrains concurrency, never usefulness — one at a time, not zero.
+- **Holding several review results means you already broke the rule**: stop dispatching, finish adjudicating what you have, and record the incident in memory.md so the cause is visible next time.
+
+The protocol also mandates foreground calls (`run_in_background: false`) — which is the physical safeguard: a foreground call blocks until it returns, so overlap is objectively impossible.
+
+## Done 🎉
+
+When all chunks are translated, all `## 待裁定` resolved, and all retrospective changes landed, return to Calibre's Ebook Translator plugin and click **Export Book**. Choose format (EPUB/PDF/AZW3), bilingual or single-language, display styles. Enjoy your book.
+
 ## Script auto-deployment
 
 This plugin package includes a `scripts/` subdirectory with five Python tools: verify-chunk.py, apply-edits.py, glossary-append.py, scan-consistency.py, export-full.py. The translation agent automatically copies these to the workspace root on the first chunk. No manual action needed.
@@ -240,58 +292,6 @@ This requirement was lost in an earlier whole-section replacement, leaving only 
 ### export-full.py — full-book export
 
 Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Confirm the placeholder count is zero first; reports retrospective-change summary and pending-adjudication items on export.
-
-## Usage
-
-### Default translation style
-
-If you don't specify a style, the workflow uses a built-in default prioritizing **accuracy**: faithful retention of content, structure, punctuation; modern standard written language; no self-inflated literary tone but preserving the source's own register; no clichés (meaning exhaustion + semantic drift); technical terms annotated with original English on first occurrence. User-specified styles take priority and are written to memory immediately.
-
-### Starting a translation
-
-    开新书 <book-name>  your style preferences, or leave blank for built-in defaults
-
-### Run one test chunk first (the AI proactively recommends this)
-
-The AI will suggest at session start: run one chunk manually to calibrate, then switch to goal mode. Observe whether the AI correctly uses the full pipeline. If correct, proceed to goal mode.
-
-### Goal mode (AI-initiated)
-
-The AI will proactively ask whether to enter goal mode (or manually `/goal`). Most decisions are autonomous; important questions go to `## 待裁定` for post-run adjudication. All quality rules apply unchanged.
-
-### Periodic checks (every ~30 chunks)
-
-Check whether the AI is still following the 14-step pipeline, outputting adjudications on screen, and running scripts 3x per chunk. Correct drift in the conversation — instructions are written to memory.
-
-### Everything you say is remembered
-
-Instructions in the conversation are written to the memory file and take priority over the AI's autonomous judgment.
-
-### Memory, glossary, translation flow, review, retrospective changes
-
-- The agent reads memory.md, glossary.md, progress.md before each chunk.
-- Draft → review → precision edit → copy to final → write back to MCP (file pipeline, zero hallucination).
-- On-screen output (term decisions, highlights, difficulties, adjudications, open issues) is copied verbatim to reports.md.
-- Review subagent reads the draft (never the final), gets file paths + style notes + checklist, returns numbered issues; adjudication is a seven-column table output before any edit.
-- Retrospective changes (回改) are recorded in memory; ripple warning scans for affected chunks.
-
-### Review serialization (hard rule, new in v1.8)
-
-**At most ONE review subagent may exist at any moment.** This is a hard cap, not a preference — it comes from a real incident: during the oz translation the main agent dispatched **30 review subagents for a single chunk** and got dozens of results back, unusable, and an enormous waste of tokens and time.
-
-- **Check before every dispatch**: call `list_agents` (scope: children) first. If any child is `running`, do NOT dispatch — wait. Completion arrives as a notification; do not poll, and never "fire a few more in the meantime".
-- **Sequential, never parallel**: a new review — a different chunk, a split half, or a follow-up on the same chunk — may only start after the previous one has finished and returned. Never put two `subagent` calls in the same message, and never use `run_in_background: true` to overlap them.
-- **The split rule is sequential too**: "split into two" means first half, wait, then second half — never both at once. A split is a fallback for a FAILED call, not a speed-up technique.
-- **Same-chunk follow-ups obey the same rule**: wait for the previous one to end, then dispatch ONE new subagent.
-- **Put all correction requests into one brief**: if you already know what needs a second look, state all of it in the SAME review task. If a follow-up is genuinely unavoidable, wait for the first to finish, then dispatch one new task that says explicitly "**this is a CONTINUING review of chunk NNN, not a fresh full review**" and lists exactly what to re-check.
-- **A follow-up IS allowed and sometimes valuable**: the same run showed that a follow-up review can be genuinely useful when the main agent is not satisfied with the first result. The rule constrains concurrency, never usefulness — one at a time, not zero.
-- **Holding several review results means you already broke the rule**: stop dispatching, finish adjudicating what you have, and record the incident in memory.md so the cause is visible next time.
-
-The protocol also mandates foreground calls (`run_in_background: false`) — which is the physical safeguard: a foreground call blocks until it returns, so overlap is objectively impossible.
-
-## Done 🎉
-
-When all chunks are translated, all `## 待裁定` resolved, and all retrospective changes landed, return to Calibre's Ebook Translator plugin and click **Export Book**. Choose format (EPUB/PDF/AZW3), bilingual or single-language, display styles. Enjoy your book.
 
 ## License
 
