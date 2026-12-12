@@ -116,7 +116,7 @@ When all chunks are translated, all `## 待裁定` resolved, and all retrospecti
 
 ## Script auto-deployment
 
-This plugin package includes a `scripts/` subdirectory with six Python tools: verify-chunk.py, apply-edits.py, glossary-append.py, scan-consistency.py, export-full.py, hash-ledger.py. The translation agent automatically copies these to the workspace root on the first chunk. No manual action needed.
+This plugin package includes a `scripts/` subdirectory with seven Python tools: verify-chunk.py, apply-edits.py, glossary-append.py, scan-consistency.py, export-full.py, hash-ledger.py, protocol-lint.py. The translation agent automatically copies these to the workspace root on the first chunk. No manual action needed.
 
 ## The script toolkit
 
@@ -336,6 +336,36 @@ Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Con
 **Rules**: never hand-edit `hashes.tsv` (any edit breaks I5); a redone draft requires a new draft snapshot with a `--note` explaining why — **that is leaving a trail, not washing it away**, and the ledger keeps both draft records; `verify --all` must run every 10 chunks and before export, and must report FAIL 0.
 
 **Why there is no human gate on redoing a draft**: a manual confirmation would interrupt the unattended goal loop, and what actually needs preventing is the **consequence** (edits claimed but not landed), not the **action**. I6's item-by-item check is what guards the consequence — it is more effective than forbidding the action, and it does not interrupt anything.
+
+### protocol-lint.py — protocol compliance check (new in v2.3)
+
+**The other tools check whether the WORK is right; this one checks whether the agent followed its own PROTOCOL.** Read-only, never modifies anything; it answers one question — did every action the protocol requires actually leave a trace? It deliberately does NOT re-check what the other tools already cover (placeholders → P, chain integrity → I5, list landing → `--verify` / I6, drift → A–M); it only looks at whether traces EXIST and are the right SHAPE.
+
+    python protocol-lint.py -s <slug>                  # whole book
+    python protocol-lint.py -s <slug> -c 12            # one chunk
+    python protocol-lint.py -s <slug> --format detail  # expand aggregated warnings
+
+**What it checks**:
+
+| Group | Checks |
+|---|---|
+| **A report structure** | Every chunk has a section; the adjudication table is seven columns; numbering has no gaps or duplicates |
+| **B progress and memory** | progress covers every chunk; memory has the 用户指令 / 回改 / 待裁定 sections |
+| **C ledger stages** | draft / review / final are all snapshotted |
+| **D cross-consistency** | Every chunk number in reports.md / progress.md really exists in translations/ |
+| **E decisions.log** | Presence and field count (format only, never content) |
+
+**Three levels, and why**: the books here span a long time — oz has full reports and a ledger, storyscience uses four-column tables, and nwtrs / storydeal / how-to-devalue have no reports.md at all because they predate the mechanism. Mixing "historical legacy" with "the pipeline actually skipped a step" would bury real problems under a flood of false FAILs on old books. So:
+
+| Level | Meaning | Example |
+|---|---|---|
+| **FAIL** | The book contradicts itself → a step really was skipped; fix it | reports covers almost every chunk but a few are missing; numbering jumps; a chunk number does not exist |
+| **WARN** | Format is off, may be legacy → adjudicate by hand (same convention as verify-chunk) | Table is not seven columns; progress is missing a chunk |
+| **INFO** | The whole book lacks a mechanism → usually predates it, **not an error**, never affects the exit code | No reports.md / no hashes.tsv |
+
+**When to run it**: every 10 chunks (alongside the periodic full scan) and before export. A FAIL means the process dropped an action — **go and add the missing trace, do not edit the lint**.
+
+**decisions.log (optional, append-only, five pipe-separated fields: `DATE | chunk | type | decision | reason`)** — records the judgements NO tool can check: why a discovery candidate was NOT registered in the glossary, why a review item was rejected, why a draft was redone. The adjudication table records what was DECIDED; this records what was deliberately NOT done, which is otherwise completely invisible. Its absence on older books is not an error.
 
 ## License
 

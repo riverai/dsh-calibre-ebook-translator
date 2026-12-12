@@ -166,8 +166,8 @@ AI 在长任务中可能偷偷偏离标准流程。建议**每 30 块左右**回
 
 ## 脚本自动部署
 
-本插件包内置 `scripts/` 子目录，包含六个 Python 工具：
-verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、export-full.py、hash-ledger.py。
+本插件包内置 `scripts/` 子目录，包含七个 Python 工具：
+verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、export-full.py、hash-ledger.py、protocol-lint.py。
 
 翻译 Agent 在首次处理新工作区时会自动从包安装路径复制这些脚本到工作区根目录（即 `books/` 所在目录）。无需手动操作。
 
@@ -412,6 +412,36 @@ v1.2 新增了七项**不依赖术语表**的检查（G-M），直接对比源�
 **规则**：绝不手改 `hashes.tsv`（任何改动都会触发 I5）；重出草稿需要重新 snapshot draft 并带 `--note` 说明原因——**这不是"洗掉"而是"留痕"**，账本会保留两条 draft 记录；每 10 块与导出前必须 `verify --all` 且 FAIL 0。
 
 **关于重出草稿为什么不设人工闸门**：人工确认会打断托管翻译流程，而真正该防的是**后果**（声称改了却没落地），不是**动作**。I6 逐条核对清单正是防后果——它比"禁止重出草稿"更有效，且不打断流程。
+
+### protocol-lint.py — 协议合规检查（v2.3 新增）
+
+**其它工具查"活干得对不对"，它查"AI 有没有遵守自己的协议"。** 只读，不修改任何文件；只回答一个问题——协议要求的动作有没有留下痕迹。它**刻意不重复**其它工具已覆盖的检查（占位符 → P、链完整 → I5、清单落地 → `--verify` / I6、漂移 → A–M），只碰痕迹的**有无**与**形状**。
+
+    python protocol-lint.py -s <slug>                  # 全书
+    python protocol-lint.py -s <slug> -c 12            # 只看某块
+    python protocol-lint.py -s <slug> --format detail  # 展开聚合项
+
+**检查项**：
+
+| 组 | 检查什么 |
+|---|---|
+| **A 报告结构** | 每块都有报告段落；裁定表是七列；编号无缺号、无重复 |
+| **B 进度与记忆** | progress 覆盖每块；memory 有「用户指令 / 回改 / 待裁定」段 |
+| **C 账本阶段** | draft / review / final 三阶段都快照过 |
+| **D 交叉一致** | reports.md / progress.md 里的块号在 translations/ 里真实存在 |
+| **E decisions.log** | 存在性与字段数（只查格式，不判内容） |
+
+**三级判定（为什么必须分三级）**：本项目的书跨度很大——oz 有完整 reports + 账本，storyscience 用 4 列表，nwtrs / storydeal / how-to-devalue 根本没有 reports.md（机制加入前译的）。把"历史遗留"与"流程真漏了"混为一谈，老书会刷屏 FAIL 而真问题被淹没。所以：
+
+| 级别 | 含义 | 例子 |
+|---|---|---|
+| **FAIL** | 当前书内部自相矛盾 → 流程真漏了，必须修 | reports 覆盖了绝大部分块却独缺几块；编号跳号；块号不存在 |
+| **WARN** | 格式不合规，可能是历史遗留 → 人工裁定（与 verify-chunk 同一约定） | 裁定表不是七列；progress 缺块 |
+| **INFO** | 整本书缺某机制 → 多半是机制加入前译的，**不算错**，永不计入退出码 | 无 reports.md / 无 hashes.tsv |
+
+**何时跑**：每 10 块（与周期完整扫描一起）和导出前。出现 FAIL 说明流程漏了动作——**去补那个痕迹，不要去改 lint**。
+
+**decisions.log（可选，append-only，五个 `|` 分隔字段：`DATE | chunk | 类型 | 决定 | 理由`）**——记录**没有任何工具能检查的判断**：N 的候选为何不登记进术语表、审校意见为何驳回、草稿为何重出。裁定表记录的是"决定了什么"，这个记录的是"**故意没做什么**"，否则它完全不可见。老书没有它不算错。
 
 ## 许可证
 
