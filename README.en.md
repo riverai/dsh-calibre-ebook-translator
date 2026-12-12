@@ -33,6 +33,8 @@ This plugin replaces it with a **file pipeline**:
 
 **Result**: zero content-token cost (bulk text bypasses model context), zero truncation risk, zero generation-induced hallucination. `write_chunk_from_file` includes built-in read-back verification (`verify_mismatch` flag). CRLF is normalized to LF, UTF-8 BOM is stripped automatically.
 
+**Why this matters — models "beautify the world"**: this pipeline does not only guard against technical errors; it guards against a *directional* kind of hallucination. AI models tend to make text read smoother, more consistent and more "correct" — so when the source contains something that clashes with what the model expects (a passage that looks redundant, an awkward construction, an implausible claim, two statements that contradict each other), it will **silently delete or smooth it over** at any of three points: saving the source, generating the translation, or writing the final back. And that content is exactly the author's real expression. Traditional MCP calls read the text into the conversation and write it back out of the conversation, giving the model two chances to "tidy up" while re-narrating it; the file pipeline keeps the text out of the model context entirely, so there is no opportunity. The independent review is the second line of defence (it too reads files, not conversation text) — only the two together keep this kind of silent distortion down.
+
 If you prefer not to use MCP, manual mode (paste chunk source text by hand) is also available, but you lose the file pipeline's anti-hallucination guarantees and automatic read/write capability.
 
 ## What is this
