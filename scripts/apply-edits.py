@@ -128,10 +128,17 @@ from pathlib import Path
 
 
 def load_edits(tsv_path: Path) -> list[tuple[str, str, str]]:
-    """读取 TSV 编辑清单，返回 [(旧串, 新串, 说明), ...]。
+    """读取 TSV 编辑清单，返回 [(旧串, 新串, 说明, 出现次序, must_not), ...]。
 
     自动剥除 UTF-8 BOM（用 utf-8-sig 读取）与行尾 \\r（CRLF 残留），
     否则首行旧串 / 各行末列会带隐藏字节，导致预检必然 count=0。
+
+    【2026-12-13 新增第 5 列 must_not（可选）】
+    落地核对时光看"新串在不在"不够：一条 old 若在文件里出现多次（当时用了 all/k，
+    或后期被别处改回），只查 new 会误判为已落地。must_not 让调用方显式声明
+    "这个旧写法在成品里必须已经消失"，--verify 据此把 SUSPECT（靠猜）升级为
+    NOT LANDED（确定）。这正是 oz 时代 check025.py 逐条清点的做法——每条采纳项
+    配一对 (must, must_not)，当时靠临时脚本、每次重写、用完即删；现在固化进工具。
     """
     raw_text = tsv_path.read_text(encoding="utf-8-sig")  # utf-8-sig 自动去 BOM
     edits = []
@@ -147,6 +154,8 @@ def load_edits(tsv_path: Path) -> list[tuple[str, str, str]]:
         new = parts[1]
         note = parts[2].rstrip("\r") if len(parts) > 2 else ""
         occ = parts[3].strip().lower() if len(parts) > 3 else ""
+        # 第 5 列 must_not：留空 = 不检查（向后兼容旧 TSV）
+        must_not = parts[4].rstrip("\r") if len(parts) > 4 else ""
         if occ and occ != "all":
             try:
                 occ = str(int(occ))
@@ -154,7 +163,7 @@ def load_edits(tsv_path: Path) -> list[tuple[str, str, str]]:
                 print(f"  警告: 第 4 列（出现次序）无法识别，改按默认处理: {occ!r}",
                       file=sys.stderr)
                 occ = ""
-        edits.append((old, new, note, occ))
+        edits.append((old, new, note, occ, must_not))
     return edits
 
 
@@ -206,14 +215,61 @@ def fix_quotes(text: str) -> tuple[str, int, int]:
     return new, n, new.count("\u0022")
 
 
+def archive_tsv(target: Path, tsv_path: Path) -> Path | None:
+    """把成功应用的 TSV 归档到 books/<slug>/edits-archive/，返回归档路径。
+
+    归档名规则（沿用 oz 已有的命名体例）：
+        chunk-NNN__<序号>__<stage>.tsv
+    序号取该块该阶段已有归档数 + 1；stage 由目标文件名推断：
+        chunk-NNN.txt          → draft
+        chunk-NNN.review.txt   → review
+        translations/ 下同名    → final
+
+    找不到 books/<slug>/ 结构时（非标准布局）静默跳过——归档是增强，不是硬门槛，
+    绝不能因为它失败而让一次成功的编辑报失败。
+    """
+    try:
+        import re as _re
+        m = _re.match(r"chunk-(\d{3})(\.review)?\.txt$", target.name)
+        if not m:
+            return None
+        chunk, is_review = m.group(1), bool(m.group(2))
+        # 从目标路径反推 slug：.../books/<slug>/<subdir>/chunk-NNN...
+        parts = target.resolve().parts
+        if "books" not in parts:
+            return None
+        bi = len(parts) - 1 - parts[::-1].index("books")
+        if bi + 1 >= len(parts):
+            return None
+        slug = parts[bi + 1]
+        if slug in ("chunks", "temptranslations", "translations"):
+            return None
+        stage = "review" if is_review else ("final" if "translations" in parts[bi + 2:bi + 3] else "draft")
+        adir = target.resolve().parents[1] / "edits-archive"
+        adir.mkdir(parents=True, exist_ok=True)
+        existing = sorted(adir.glob(f"chunk-{chunk}__*__{stage}.tsv"))
+        seq = len(existing) + 1
+        dest = adir / f"chunk-{chunk}__{seq:03d}__{stage}.tsv"
+        dest.write_bytes(tsv_path.read_bytes())
+        return dest
+    except Exception as e:                      # 归档失败绝不影响编辑本身
+        print(f"  （归档跳过：{e}）")
+        return None
+
+
 def verify_landed(target: Path, tsv_path: Path) -> int:
     """落地核对（只读）：逐条判断 TSV 里的改动是否真的出现在目标文件里。
 
     判定（按可靠性排序）：
-      LANDED      old 已不存在，new 存在            → 这条确定落地了
-      NOT LANDED  new 不存在                          → **漏了**，必须重提
-      SUSPECT     new 存在，但 old 也还在             → 落地不彻底（可能只改了一处、
-                                                       或别处还留着旧写法），须人工看
+      LANDED      new 存在，且（old 已消失 或 该条未声明 must_not）  → 确定落地
+      NOT LANDED  new 不存在                                          → **漏了**，必须重提
+      SUSPECT     new 存在，但 old 也还在                             → 落地不彻底，须人工看
+    【2026-12-13】第 5 列 must_not 让 SUSPECT 升级为 NOT LANDED：
+      若一条明确声明了 must_not（"这个旧写法必须已经消失"）而 old 仍在，
+      就不必再靠人工判断"是不是别处还有同名字符串"——直接判 NOT LANDED。
+      这把 oz 时代 check025.py 的逐条 (must, must_not) 清点固化进了工具：
+      当时每块都要重写一遍临时脚本、用完即删，没有任何归档。
+
     为什么不能只判 new 在不在：一条 old 若在文件里出现多次（apply 当时用了 all/k，
     或后期又被别处改回），只查 new 会误判为落地。old 仍在就是不可靠信号。
 
@@ -226,22 +282,30 @@ def verify_landed(target: Path, tsv_path: Path) -> int:
         print("  编辑清单为空，无可核对。")
         return 0
     n_ok = n_missing = n_suspect = 0
-    for i, (old, new, note, _occ) in enumerate(edits, 1):
+    for i, (old, new, note, _occ, must_not) in enumerate(edits, 1):
         has_old = old in t
         has_new = new in t
-        if not has_old and has_new:
-            status, n_ok = "LANDED    ", n_ok + 1
-        elif not has_new:
+        declared = bool(must_not)          # 第 5 列非空 = 调用方明确要求旧写法消失
+        if not has_new:
             status, n_missing = "NOT LANDED", n_missing + 1
-        else:
+        elif has_old and declared:
+            # 声明了 must_not 却仍存在 → 不是"可能"，是确定没落地干净
+            status, n_missing = "NOT LANDED", n_missing + 1
+        elif has_old:
             status, n_suspect = "SUSPECT   ", n_suspect + 1
+        else:
+            status, n_ok = "LANDED    ", n_ok + 1
         if status != "LANDED    ":
             print(f"  [{status}] #{i} {note}")
-            if status == "NOT LANDED":
+            if not has_new:
                 print(f"             期望出现的新串未找到: {new[:60]}")
+            elif declared:
+                print(f"             第 5 列 must_not 声明该旧写法必须消失，但它仍在: {old[:60]}")
+                print(f"             （确定未落地干净——不是\"别处同名\"，须重提或补改）")
             else:
                 print(f"             旧串仍在文件中: {old[:60]}")
-                print(f"             （落地不彻底：可能只改了一处，或别处仍留着旧写法）")
+                print(f"             （落地不彻底：可能只改了一处，或别处仍留着旧写法；")
+                print(f"               若确定该旧写法应全部消失，请在第 5 列写 must_not 以消除歧义）")
     print(f"\n  合计 {len(edits)} 条：LANDED {n_ok}，NOT LANDED {n_missing}，SUSPECT {n_suspect}")
     if n_missing or n_suspect:
         print("  ⚠ 未清零。必须对照【原裁定清单】逐条重提——不是只补报错那一条。")
@@ -323,7 +387,7 @@ def main() -> int:
     ok = True
     n_missing = 0   # count=0：旧串不存在（多为引号形态/编码不匹配）
     n_dupe = 0      # count>1：旧串不唯一（需加长锚点）
-    for i, (old, new, note, occ) in enumerate(edits, 1):
+    for i, (old, new, note, occ, _must_not) in enumerate(edits, 1):
         n = t.count(old)
         if occ == "":
             if n == 1:
@@ -399,7 +463,7 @@ def main() -> int:
     # ── 应用替换（逐条断言，绝不静默空操作）──
     print("\n=== 应用修改 ===")
     total_reps = 0
-    for i, (old, new, note, occ) in enumerate(edits, 1):
+    for i, (old, new, note, occ, _must_not) in enumerate(edits, 1):
         cnt = t.count(old)
         if occ == "":
             need_ok = (cnt == 1)
@@ -427,6 +491,15 @@ def main() -> int:
     # ── 回读确认 ──
     lines = target.read_text(encoding="utf-8").splitlines()
     print(f"\n已写回 {target.name}，行数={len(lines)}")
+
+    # ── 自动归档 TSV（2026-12-13 新增）──
+    # 为什么必须自动：oz 时代每块都要临时写 checkNNN.py 做逐条清点、TSV 用完即删，
+    # 没有任何归档——账本里那句 "edits=18 findings=18" 因此只是自称，无法反查
+    # "第 7 条到底改了没"。归档让清单与成品同寿命，账本才可能用哈希把它钉住
+    # （见 hash-ledger.py 的 findings_sha256 列）。
+    archived = archive_tsv(target, tsv)
+    if archived:
+        print(f"  已归档清单：{archived}")
     return 0
 
 

@@ -166,8 +166,8 @@ AI 在长任务中可能偷偷偏离标准流程。建议**每 30 块左右**回
 
 ## 脚本自动部署
 
-本插件包内置 `scripts/` 子目录，包含五个 Python 工具：
-verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、export-full.py。
+本插件包内置 `scripts/` 子目录，包含六个 Python 工具：
+verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、export-full.py、hash-ledger.py。
 
 翻译 Agent 在首次处理新工作区时会自动从包安装路径复制这些脚本到工作区根目录（即 `books/` 所在目录）。无需手动操作。
 
@@ -213,13 +213,15 @@ verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、ex
 所有对译文的批量编辑**必须**通过此工具，禁止另写一次性脚本。它的设计每一项都对应一次真实事故：
 
 - **唯一性断言**：每条 `old_string` 在目标文件中必须恰好出现一次，否则整批回滚（"FATAL: BATCH ROLLED BACK"）——防止误伤
-- **occurrence 列（第 4 列，可选）**：处理重复字符串的三种方式——空 = 严格唯一（默认）；`all` = 替换全部（**仅限 whole-line 锚点**，短串+all 是事故不是功能）；`k` = 替换第 k 个
-- **批内冲突预检**：同一批里两条编辑的 `old_string` 相同（或一个是另一个的子串）会被拒绝——这源于一次真实事故：两条编辑共享一个 old_string，都通过了唯一性预检，但按顺序应用时第二条成了静默空操作（`str.replace` 返回原文），仍然打印 "applied"，一条术语修正就这么消失了，很久之后才被全书扫描发现
+- **occurrence 列（第 4 列，可选）**：处理重复字符串的三种方式——空 = 严格唯一（默认）；`all` = 替换全部（**仅限 whole-line 锚点**，短串+all 是事故不是功能）；`k` = 只替换第 k 个。**`k` 不是罕见用法**：同一短语在一行或一块里出现多次、只想改第 k 处时，它是唯一正解（oz chunk 035 L51 的修正即用 occurrence=2）；而且两条 old 有包含关系时，occurrence 不同即可让它们合法共存，不必拆批
+- **批内冲突预检**：**冲突有两类**——两条 `old_string` **完全相同**，或一条是另一条的**子串**；两类都会被拒绝整批。前者源于一次真实事故：两条编辑共享一个 old_string，都通过了唯一性预检，但按顺序应用时第二条成了静默空操作（`str.replace` 返回原文），仍然打印 "applied"，一条术语修正就这么消失了，很久之后才被全书扫描发现。后者的实例是 oz chunk 035：#7 取整行 `L7  《奥兹国奇遇记》的作者是莱曼·弗兰克·鲍姆。`、#11 只取 `《奥兹国奇遇记》`——工具正确拦下（文件未被触碰），处置是拆成两批（A 批 16 条 + B 批 1 条）全部落地。
+    **两种解法按场景选**：两条改的是**同一处**（一个想改整行、一个想改其中的词）→ 合并成**一条**整行编辑，new 用链式 replace 串起所有改动；两条改的是**不同处**、只是短语恰好有包含关系 → 拆成两批先后应用，或给其中一条加 occurrence（`all` / `k`）显式指定位置。
 - **引号形态陷阱防护**：ASCII `"` (U+0022) 与全角 `""` (U+201C/U+201D) 肉眼相同但字节不同，手打 old_string 必然出错。脚本自动剥离 BOM 和 CR，但引号形态须从文件实读或按码位构造
 - **`--fix-quotes`**：ASCII 双引号按开/关方向交替转为全角（只动双引号，保留英文撇号如 `Swann's Way`）
 - **回改双写**：回改触及成品时，同一份 TSV 要同时应用到 `translations/` 和 `temptranslations/.review.txt`，然后跑 verify-chunk.py 确保审校稿→成品逐字一致
+- **自动归档（v2.2 新增）**：成功后自动把 TSV 复制到 `books/<slug>/edits-archive/chunk-NNN__序号__stage.tsv`——**"用完即删"改为自动归档**，清单与成品同寿命，账本才可能用哈希把它钉住。归档失败绝不影响编辑本身
 
-输入为 TSV 文件（`old_string<TAB>new_string<TAB>note<TAB>occurrence`），用完即删。
+输入为 TSV 文件（`old_string<TAB>new_string<TAB>note<TAB>occurrence<TAB>must_not`），**不要用完即删**（脚本会自动归档）。第 5 列 `must_not` 可选：填上"该旧写法在成品里必须已经消失"，`--verify` 就会把它的残留判为 **NOT LANDED**（确定）而非 SUSPECT（靠猜）。
 
 #### `--verify` 落地核对（v2.0 新增）
 
@@ -229,9 +231,11 @@ verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、ex
 
 | 状态 | 含义 | 处置 |
 |---|---|---|
-| **LANDED** | old 已消失、new 存在 | 确定落地 |
-| **NOT LANDED** | new 不存在 | **漏了**，必须重提 |
-| **SUSPECT** | new 存在但 old 也还在 | 落地不彻底（只改一处，或别处仍留旧写法），须人工看 |
+| **LANDED** | new 存在且 old 已消失（或该条未声明 must_not） | 确定落地 |
+| **NOT LANDED** | new 不存在；或声明了 must_not 而 old 仍在 | **漏了**，必须重提 |
+| **SUSPECT** | new 存在但 old 仍在，且该条未声明 must_not | 落地不彻底（可能只改一处，或别处仍留旧写法），须人工看 |
+
+**`must_not`（第 5 列，v2.2 新增）把 SUSPECT 升级为 NOT LANDED**：若一条明确声明"这个旧写法必须已经消失"而它仍在，就不必再靠人判断"是不是别处还有同名字符串"——直接判确定未落地。这把 oz 时代 `check025.py` 的逐条 (must, must_not) 清点固化进了工具：当时每块都要重写一遍临时脚本、用完即删、没有任何归档。
 
 **为什么必须有它**：oz chunk 020–024 共 **5 处采纳项未落地**（chunk 020「金帽子→金冠」2 处；chunk 022 的「掰回→扳回」「整回了原来的模样→恢复成原来的样子」「她自己重逢老友→她自己也因为和老朋友重逢」3 处）。根因链是：chunk 022 收到 4 个版本的审校清单 → 分批建 4 个 TSV → 其中一批有 1 条 old 不匹配触发**整批回滚** → 重建时**只补了报错那一条，把同批另外 3 条丢掉了** → 而事后**没有任何检查把清单与文件对照**。
 
@@ -374,6 +378,40 @@ v1.2 新增了七项**不依赖术语表**的检查（G-M），直接对比源�
 ### export-full.py — 全书导出
 
 按块号顺序拼接所有 `translations/chunk-NNN.txt` 为 `translations/_full.txt`。导出前先确认占位符已清零，导出时报告回改汇总和待裁定条目。
+
+### hash-ledger.py — 过程审计（v2.2 新增）
+
+**verify-chunk 查"文件对不对"，hash-ledger 查"过程有没有走样"。** 它把草稿/审校稿/成品各钉一个 SHA-256 快照进 append-only 链式账本 `books/<slug>/hashes.tsv`，再按需校验不变量。
+
+    python hash-ledger.py -s <slug> snapshot -c N -stage draft
+    python hash-ledger.py -s <slug> snapshot -c N -stage review --edits K --findings F --findings-file books/<slug>/edits-archive/chunk-NNN__001__review.tsv
+    python hash-ledger.py -s <slug> snapshot -c N -stage final
+    python hash-ledger.py -s <slug> verify -c N          # 单块
+    python hash-ledger.py -s <slug> verify --all         # 全书；每 10 块与导出前必跑，FAIL 必须为 0
+    python hash-ledger.py -s <slug> migrate              # 旧 11 列账本升级为 12 列（自动备份）
+
+**为什么需要它（chunk 013 事故）**：审校返回意见后，agent 没有用 apply-edits.py 应用，而是**改了生成脚本、重新生成整块草稿**，再复制为审校稿与成品。verify-chunk 报"草稿→成品改动 0 行"，审校工作完全不可见；译文恰好正确，但没人能从文件看出这块被重做过。账本让这类事件可见。
+
+**六条不变量**：
+
+| 编号 | 内容 | 抓什么 |
+|---|---|---|
+| **I1** | 成品 == 审校稿逐字一致 | 成品不是从审校稿复制的 |
+| **I2** | 草稿当前 hash == 账本最新 draft 快照 | **送审后重写/重生成草稿**（chunk 013） |
+| **I3** | `findings>0` 时 `draft != review` | 有发现却零改动 |
+| **I4** | `edits>0` 时草稿→成品差异行数 ≥ 1 | 声称应用了编辑但成品没变 |
+| **I5** | 账本 prev 连续、全部 rowhash 可复算 | 账本被改/删/插 |
+| **I6** | 绑定了清单时，清单每一条都必须落地 | **部分落地**（26 条只落 23 条） |
+
+**为什么必须有 I6**：I3 与 I4 结构上太粗——审校 5 条只落 1 条时，`draft != review` 让 I3 通过、差异行数 ≥1 让 I4 也通过。这正是 oz chunk 020–024 的形态（26 条发现、23 条落地）。把清单用 SHA-256 钉住再逐条核对才补得上这个洞；判定与 `apply-edits.py --verify` 完全同口径，账本与编辑工具不会各判各的。
+
+**清单绑定**：review 快照时带 `--findings-file` 指向归档 TSV，脚本把它的哈希写进账本——**`edits=18` 不再是自称**，清单被钉住、可事后反查、不可悄悄替换。若 verify 时在 `edits-archive/` 找不到哈希相符的文件，报 WARN。旧账本无此列时正常读取，跑一次 `migrate` 即可升级。
+
+**基线不是实时锚点**：`baseline` 记录的是"这些文件**现在**长这样"，不是"当时流水线是这样走的"。`verify --all` 会单列哪些块只有事后基线——**I2 对这些块没有防护力**。oz 那 45 条基线时间戳全是同一秒，正是事后补记的证明。
+
+**规则**：绝不手改 `hashes.tsv`（任何改动都会触发 I5）；重出草稿需要重新 snapshot draft 并带 `--note` 说明原因——**这不是"洗掉"而是"留痕"**，账本会保留两条 draft 记录；每 10 块与导出前必须 `verify --all` 且 FAIL 0。
+
+**关于重出草稿为什么不设人工闸门**：人工确认会打断托管翻译流程，而真正该防的是**后果**（声称改了却没落地），不是**动作**。I6 逐条核对清单正是防后果——它比"禁止重出草稿"更有效，且不打断流程。
 
 ## 许可证
 

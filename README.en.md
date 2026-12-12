@@ -116,7 +116,7 @@ When all chunks are translated, all `## 待裁定` resolved, and all retrospecti
 
 ## Script auto-deployment
 
-This plugin package includes a `scripts/` subdirectory with five Python tools: verify-chunk.py, apply-edits.py, glossary-append.py, scan-consistency.py, export-full.py. The translation agent automatically copies these to the workspace root on the first chunk. No manual action needed.
+This plugin package includes a `scripts/` subdirectory with six Python tools: verify-chunk.py, apply-edits.py, glossary-append.py, scan-consistency.py, export-full.py, hash-ledger.py. The translation agent automatically copies these to the workspace root on the first chunk. No manual action needed.
 
 ## The script toolkit
 
@@ -145,7 +145,13 @@ Placeholders (`{{id_00006}}` and similar) are anchors Calibre left for **images,
 
 ### apply-edits.py — precision batch-edit tool (the only approved edit path)
 
-All batch edits **must** go through this tool. Uniqueness assertion (exactly once or batch rollback), occurrence column (empty/all/k), batch-conflict precheck (two edits sharing old_string rejected — stems from a real silent-no-op incident), quote-glyph trap protection, `--fix-quotes`, and retroactive dual-write (same TSV to both translations/ and .review.txt).
+All batch edits **must** go through this tool. Uniqueness assertion (exactly once or batch rollback), occurrence column (empty/all/k), batch-conflict precheck, quote-glyph trap protection, `--fix-quotes`, and retroactive dual-write (same TSV to both translations/ and .review.txt).
+
+**The occurrence column (4th, optional)**: empty = must appear EXACTLY ONCE (default, strictest); `all` = replace every occurrence (**whole-line anchors only** — short-string + `all` is a bug, not a feature); `k` = replace only the k-th occurrence. **`k` is not an exotic case**: when the same phrase occurs several times in a line or chunk and only the k-th one must change, it is the only correct answer (oz chunk 035 L51 used occurrence=2). It also lets two edits whose `old_string`s contain one another coexist legally, without splitting into separate batches.
+
+**Batch-conflict precheck — there are TWO classes, not one**: two `old_string`s that are **identical**, or one being a **substring** of the other; both cause the whole batch to be refused. The first stems from a real incident: two edits sharing an `old_string` both passed the uniqueness precheck, but applying them in order made the second a silent no-op (`str.replace` returned the original) while still printing "applied" — a term correction vanished and was found only much later by a whole-book scan. The second is exemplified by oz chunk 035: #7 took the whole line `L7  《奥兹国奇遇记》的作者是莱曼·弗兰克·鲍姆。` while #11 took just `《奥兹国奇遇记》` — the tool correctly refused (file untouched) and the fix was to split into two batches (16 + 1), which landed completely.
+
+**Two remedies, pick by situation**: if both edits target the **same place** (one wants the whole line, the other a word inside it) → merge them into **one** whole-line edit whose `new` chains the replaces; if they target **different places** and merely happen to have a containment relation → either split them into separate batches applied one after another, or give one of them an occurrence spec (`all` / `k`).
 
 #### `--verify` landed check (new in v2.0)
 
@@ -155,9 +161,13 @@ All batch edits **must** go through this tool. Uniqueness assertion (exactly onc
 
 | State | Meaning | Action |
 |---|---|---|
-| **LANDED** | old gone, new present | Confirmed |
-| **NOT LANDED** | new absent | **Missed** — must be resubmitted |
-| **SUSPECT** | new present but old still there | Incomplete (only one occurrence changed, or the old wording survives elsewhere) — needs a look |
+| **LANDED** | new present and old gone (or the item declares no must_not) | Confirmed |
+| **NOT LANDED** | new absent; or must_not was declared and old survives | **Missed** — must be resubmitted |
+| **SUSPECT** | new present but old still there, and the item declares no must_not | Incomplete (only one occurrence changed, or the old wording survives elsewhere) — needs a look |
+
+**`must_not` (5th column, new in v2.2) upgrades SUSPECT to NOT LANDED**: when an item explicitly declares "this old wording must be gone" and it is still there, there is no need for a human to judge whether it is merely a same-named string elsewhere — it is reported as definitely not landed. This hardens the per-item (must, must_not) counting that oz-era `check025.py` did: back then a throwaway script was rewritten for every chunk, deleted after use, and never archived.
+
+**Automatic archiving (new in v2.2)**: after a successful apply, the TSV is copied to `books/<slug>/edits-archive/chunk-NNN__seq__stage.tsv` — **"delete after use" becomes "archive automatically"**, so the list lives as long as the book and the ledger can pin it by hash. Archiving never fails the edit itself.
 
 **Why it has to exist**: oz chunk 020–024 lost **5 accepted review items** (2 in chunk 020 「金帽子→金冠」; 3 in chunk 022 — 「掰回→扳回」, 「整回了原来的模样→恢复成原来的样子」, 「她自己重逢老友→她自己也因为和老朋友重逢」). The causal chain: chunk 022 received four versions of the review list → four TSVs were built → one batch had a single mismatched `old` and **rolled back entirely** → the rebuild **only fixed the reported line and dropped the other three in that batch** → and afterwards **nothing compared the list against the file**.
 
@@ -292,6 +302,40 @@ This requirement was lost in an earlier whole-section replacement, leaving only 
 ### export-full.py — full-book export
 
 Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Confirm the placeholder count is zero first; reports retrospective-change summary and pending-adjudication items on export.
+
+### hash-ledger.py — process audit (new in v2.2)
+
+**verify-chunk checks whether the FILES are right; hash-ledger checks whether the PROCESS was followed.** It pins a SHA-256 snapshot of draft / review / final into an append-only chained ledger `books/<slug>/hashes.tsv` and verifies invariants on demand.
+
+    python hash-ledger.py -s <slug> snapshot -c N -stage draft
+    python hash-ledger.py -s <slug> snapshot -c N -stage review --edits K --findings F --findings-file books/<slug>/edits-archive/chunk-NNN__001__review.tsv
+    python hash-ledger.py -s <slug> snapshot -c N -stage final
+    python hash-ledger.py -s <slug> verify -c N          # one chunk
+    python hash-ledger.py -s <slug> verify --all         # whole book; mandatory every 10 chunks and before export, FAIL must be 0
+    python hash-ledger.py -s <slug> migrate              # upgrade an old 11-column ledger to 12 columns (auto-backs-up)
+
+**Why it exists (chunk 013 incident)**: after the review returned its findings, the agent did not apply them with apply-edits.py — it edited its generation script and **REGENERATED the whole draft**, then copied that as review and final. verify-chunk reported "draft to final changed lines: 0", so the review work was invisible; the text happened to be correct, but nothing could show the block had been redone. The ledger makes that class of event visible.
+
+**The six invariants**:
+
+| # | Invariant | What it catches |
+|---|---|---|
+| **I1** | final == review byte-for-byte | The final was not copied from the review file |
+| **I2** | The draft file still hashes to its latest snapshot | **The draft was rewritten/regenerated after being sent for review** (chunk 013) |
+| **I3** | `findings > 0` requires `draft != review` | Findings were reported but nothing changed |
+| **I4** | `edits > 0` requires at least one changed line | Edits were claimed but the final did not change |
+| **I5** | prev is continuous and every rowhash recomputes | The ledger was edited, deleted or inserted into |
+| **I6** | When a list was bound, every item in it must have landed | **Partial landing** (26 findings, 23 landed) |
+
+**Why I6 is necessary**: I3 and I4 are structurally too coarse. If the review found 5 items and only 1 landed, `draft != review` lets I3 pass and the changed-line count ≥ 1 lets I4 pass — exactly the shape of the oz chunk 020–024 incident (26 findings, 23 landed). Binding the list by SHA-256 and checking it item by item is what closes that hole; the judgement is identical to `apply-edits.py --verify`, so the ledger and the edit tool never disagree.
+
+**Binding the list**: pass `--findings-file` on the review snapshot, pointing at the archived TSV. The script hashes it into the ledger, so **`edits=18` is no longer a self-reported number** — the list is pinned, can be looked up later, and cannot be quietly swapped. If verify later cannot find a file with that hash in `edits-archive/`, it reports a WARN. An old ledger without this column is read normally; run `migrate` once to upgrade it.
+
+**A baseline is not a real-time anchor**: `baseline` records state "these files look like this NOW", not "the pipeline ran like this THEN". `verify --all` lists which chunks have only post-hoc baselines, because **I2 has no protective power over them** — the 45 baseline rows in oz all carry the same timestamp, which is the proof they were written after the fact.
+
+**Rules**: never hand-edit `hashes.tsv` (any edit breaks I5); a redone draft requires a new draft snapshot with a `--note` explaining why — **that is leaving a trail, not washing it away**, and the ledger keeps both draft records; `verify --all` must run every 10 chunks and before export, and must report FAIL 0.
+
+**Why there is no human gate on redoing a draft**: a manual confirmation would interrupt the unattended goal loop, and what actually needs preventing is the **consequence** (edits claimed but not landed), not the **action**. I6's item-by-item check is what guards the consequence — it is more effective than forbidding the action, and it does not interrupt anything.
 
 ## License
 
