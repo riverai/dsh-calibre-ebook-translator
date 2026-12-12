@@ -155,7 +155,9 @@ v1.2 adds seven **glossary-independent** checks (G-M) that compare source and tr
 **G-M in detail (glossary-independent, new in v1.2)**:
 
 - **G. Repeated-line consistency** — a source line that is EXACTLY identical wherever it appears must be translated identically. Covers what A-F are structurally blind to: contents entries vs real chapter headings, repeated column names, running heads/feet. SCOPE WARNING: G only sees byte-identical lines; a contents line "Chapter 22: X" and body heading "X" are NOT the same line — that needs H.
-- **H. Heading-normalized comparison** — closes G's blind spot. Both sides have structural prefixes stripped (Chapter N: / Part X: / 1) / 100. / roman numerals / 第N章：), then translated cores are compared. G and H are complementary and do not double-report.
+- **H. Heading-normalized comparison** — closes G's blind spot. Both sides have structural prefixes stripped (Chapter N: / Part X: / 1) / 100. / roman numerals — separators `.` `)` **and** `:` are all recognised / 第N章：), then translated cores are compared. G and H are complementary and do not double-report.
+    **v1.9 fix: the roman-numeral separator must include the colon.** The old regex accepted only `.` and `)`, while all 24 contents lines in oz use the form `XVII: How the Balloon Was Launched` (roman numeral + **colon**) — so the contents line and the body line became two different keys, H never grouped them, and **only 6 of 24 chapters were compared at all**. Cross-chunk heading divergence was therefore completely invisible to H (contents L83 had been rendered 「第十七章：热气球如何升空」 while the body said 「气球是怎样升空的」, though the source has no "hot" — found only by a manual line-by-line comparison). After the fix oz's comparable heading groups go from **6 to 30**.
+    **A separator must be followed by at least one whitespace** — this is not optional: it is what stops `I'm` / `I'll` / `I've` / `L'Oreal` style body lines (13 real lines across four books) from being stripped. Measured across all six books, the colon extension touches exactly those 24 contents lines in oz chunk-000 and **nothing else**.
 - **I. Untranslated residue** — whole-line: source is English prose (≥3 lowercase words, length ≥40, minus URLs) and translation has NO CJK character. In-line: ≥8 consecutive English words. Using "lowercase words" lets Title Case company names drop out automatically. Measured: a 24-line reference list left entirely in English.
 - **J. Number consistency** — the CRITICAL measured fact: Chinese translations write numbers in Chinese numerals a great deal (1970s→二十世纪七八十年代, 3.6 billion→三十六亿, 126,000→十二万六千). J expands each number into all legitimate spellings before comparing. Measured iteration: 73→0.
 - **K. Identifier retention** — URLs, DOIs, ISBNs, citation years, postcodes must appear in the translation, verbatim or by value. ISBN compares DIGITS ONLY. Measured: 16 URLs + 9 DOIs lost in one book.
@@ -247,6 +249,20 @@ Instructions in the conversation are written to the memory file and take priorit
 - On-screen output (term decisions, highlights, difficulties, adjudications, open issues) is copied verbatim to reports.md.
 - Review subagent reads the draft (never the final), gets file paths + style notes + checklist, returns numbered issues; adjudication is a seven-column table output before any edit.
 - Retrospective changes (回改) are recorded in memory; ripple warning scans for affected chunks.
+
+### Review serialization (hard rule, new in v1.8)
+
+**At most ONE review subagent may exist at any moment.** This is a hard cap, not a preference — it comes from a real incident: during the oz translation the main agent dispatched **30 review subagents for a single chunk** and got dozens of results back, unusable, and an enormous waste of tokens and time.
+
+- **Check before every dispatch**: call `list_agents` (scope: children) first. If any child is `running`, do NOT dispatch — wait. Completion arrives as a notification; do not poll, and never "fire a few more in the meantime".
+- **Sequential, never parallel**: a new review — a different chunk, a split half, or a follow-up on the same chunk — may only start after the previous one has finished and returned. Never put two `subagent` calls in the same message, and never use `run_in_background: true` to overlap them.
+- **The split rule is sequential too**: "split into two" means first half, wait, then second half — never both at once. A split is a fallback for a FAILED call, not a speed-up technique.
+- **Same-chunk follow-ups obey the same rule**: wait for the previous one to end, then dispatch ONE new subagent.
+- **Put all correction requests into one brief**: if you already know what needs a second look, state all of it in the SAME review task. If a follow-up is genuinely unavoidable, wait for the first to finish, then dispatch one new task that says explicitly "**this is a CONTINUING review of chunk NNN, not a fresh full review**" and lists exactly what to re-check.
+- **A follow-up IS allowed and sometimes valuable**: the same run showed that a follow-up review can be genuinely useful when the main agent is not satisfied with the first result. The rule constrains concurrency, never usefulness — one at a time, not zero.
+- **Holding several review results means you already broke the rule**: stop dispatching, finish adjudicating what you have, and record the incident in memory.md so the cause is visible next time.
+
+The protocol also mandates foreground calls (`run_in_background: false`) — which is the physical safeguard: a foreground call blocks until it returns, so overlap is objectively impossible.
 
 ## Done 🎉
 
