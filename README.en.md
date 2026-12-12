@@ -98,9 +98,9 @@ In real runs the AI sometimes registers **everyday words** (success / time / fac
 
 The scan side behaves in the opposite direction on purpose: the **check side** (A/B/E/F) drops retired rows entirely, as if they did not exist; the **discovery side** (`--discover` / `--index`) still counts a retired term's 原文 as "already covered" — which is what severs the recommend-add-retire loop.
 
-### scan-consistency.py — cross-chunk consistency scanner (v1.2 major upgrade: 13 checks)
+### scan-consistency.py — cross-chunk consistency scanner (14 checks)
 
-**The most powerful quality assurance tool in the workflow, and the core of the v1.2 upgrade.**
+**The most powerful quality assurance tool in the workflow.** v1.2 added seven glossary-independent checks (G–M); v1.5 added P for placeholder backfill tracking.
 
 The early version had only six checks (A-F), all glossary-dependent — meaning **anything the glossary didn't cover was completely invisible**. A chapter heading never registered as a term, a set of numbers never entered into the table, an entire reference list left untranslated — A-F were structurally blind to all of these. In practice: one book had 6 repeated-line divergences, a 24-line reference list entirely untranslated, 16 URLs and 9 DOIs lost — A-F caught none of them.
 
@@ -121,8 +121,9 @@ v1.2 adds seven **glossary-independent** checks (G-M) that compare source and tr
 | **K. Identifier retention** ⭐ | No | URLs/DOIs/ISBNs/citation years must survive | 16 URLs + 9 DOIs lost |
 | **L. Cross-reference consistency** ⭐ | No | "see Chapter 12" → 第12章 or 第十二章 accepted | 5 books L=0 |
 | **M. Per-line volume anomaly** ⭐ | No | Extreme length ratio (compression<0.08 / expansion>2.5) | False positives 179→0-2 |
+| **P. Placeholder backfill** ⭐⭐ | No | How many `〔待定〕` placeholders are still un-backfilled | MUST be 0 before export |
 
-⭐ = new in v1.2, glossary-independent, **immune to the coverage ceiling**.
+⭐ = new in v1.2, glossary-independent, **immune to the coverage ceiling**. ⭐⭐ = new in v1.5, tracks a to-do list rather than checking translation quality.
 
 **A-F in detail (glossary-dependent checks)**:
 
@@ -143,6 +144,8 @@ v1.2 adds seven **glossary-independent** checks (G-M) that compare source and tr
 - **L. Cross-reference consistency** — "see Chapter 12" must yield 第12章 OR 第十二章 — BOTH accepted. Page references and Kindle locations only require the number to survive.
 - **M. Per-line volume anomaly** — the WEAKEST check: measured p5≈0.26, median 0.31-0.41, p95≈0.58-1.04 across five books. Only ABSOLUTE extreme thresholds: compression <0.08, expansion >2.5. The script prints the book's own distribution for human judgment.
 
+**P. Placeholder backfill (new in v1.5)** — lists every `〔待定〕` placeholder still un-backfilled. It deliberately does NOT affect the exit code: during translation it is supposed to be non-zero, and gating it would push the AI to hard-translate at contents time just to clear the number, re-installing the original defect. Checks G and H **skip any group containing a placeholder** ("placeholder vs final translation" is the expected state; both feed the exit code, so counting it would stall the pipeline). See "The contents-time placeholder mechanism" below.
+
 **Exit codes**: 0 = clean, 2 = findings to adjudicate, 1 = error. Tier 2 does NOT affect the exit code. What gates it: Tier 1 drift, deprecated residue, review/final divergence, class-A collisions, repeated-line divergence, heading divergence, untranslated residue, missing identifiers, number mismatch, broken cross-references, volume outliers. --strict-all makes Tier 2 gate; --exit-zero forces 0.
 
 **Exceptions**: `.scan-exceptions` file, three granularities plus a pipe form: `NNN:L 原文 理由` / `NNN 原文 理由` / `* 原文 理由` / `NNN:L | 原文含空格时 | 理由`. Apply to A/B/E and G-M alike. Register ONLY adjudicated legitimate deviations. Do NOT register a book-wide exception for an everyday-sense word — leave it in Tier 2.
@@ -155,9 +158,32 @@ This requirement was lost in an earlier whole-section replacement, leaving only 
 
 **Core discipline — never loosen the matcher**: when a check produces false positives, the correct response is to **keep the matcher strict and register an explicit exception**. Relaxing the rule (adding candidates, accepting composites) buys quiet at the price of PERMANENT BLINDNESS — a missed drift never announces itself. This has happened twice in this project already.
 
+### The contents-time placeholder mechanism (new in v1.5)
+
+**The problem**: five books produced **182 groups** of "contents translated early, body heading translated later, nobody aligned" divergences (how-to-devalue 95, nwtrs 55, storyscience 30, storydeal 2; statusgame's 6 were fixed to 0).
+
+**The root cause is not carelessness — it is that a decision was demanded where no information existed.** A heading is a highly condensed noun phrase; without context there is no way to tell whether CLIMAX should be 高潮 (a narrative term) or 顶点 (everyday usage). Contents lines also carry numbering prefixes with no format reference. And the contents page itself carries almost no information — readers do not read only the contents; the body heading is what actually gets read.
+
+**The mechanism**: when a heading-type phrase cannot be settled yet, translate it as a fixed-format placeholder, deferring the decision to body time:
+
+    100. 〔待定〕（IDENTIFY THE CLIMAX）
+
+**Why the format must be exactly `〔待定〕（原文）`**:
+- `〔待定〕` is Chinese, so check I never reports the line as untranslated
+- the English original MUST sit inside full-width parentheses, because check I strips bracketed spans before its "≥8 consecutive English words" test. Long contents entries (`Brummelman, E., Thomaes, S., Nelemans, S. A., Castro, B. O., Overbeek,`) exceed 8 words easily and would be reported **every single chunk** otherwise
+- keeping the original lets you locate the line for backfill without re-reading the source
+- line count and structure are unchanged, so verify-chunk alignment and MCP blocks are unaffected
+
+**Three obligations**:
+1. **Register it the same turn** — one summary line in memory.md `## 待裁定` (chunk, how many lines, what is pending), with the LINE NUMBERS in that chunk's progress.md 遗留问题. Reason: memory.md is re-read at the start of every chunk and must stay short; a 100-line contents page would bloat it beyond readability.
+2. **Pay it back at the body occurrence** — by then you have full context, a settled style and a mature glossary. Decide, backfill the contents line with apply-edits.py (this is a 回改, so run the full procedure including the MCP write-back), then delete the 待裁定 entry.
+3. **Clear it before export** — `scan-consistency.py --pending` MUST be 0, otherwise refuse to export. A non-zero count means the reader would see `〔待定〕` in the finished book's contents — worse than two inconsistent translations.
+
+**Safety net**: even if the AI misjudges "this looks like a contents entry", G and H will still catch the line after backfill if it disagrees elsewhere. The scanner is that layer of insurance.
+
 ### export-full.py — full-book export
 
-Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Reports retrospective-change summary and pending-adjudication items.
+Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Confirm the placeholder count is zero first; reports retrospective-change summary and pending-adjudication items on export.
 
 ## Usage
 

@@ -139,6 +139,21 @@ scan-consistency.py — 跨块一致性扫描器（v2.1）
        所以按中位数倍数设阈值必然误报（实测 179/115/118 条）。改用绝对极端阈值后
        命中 0–2 条。脚本每次都会打印本书的分布（p5/中位/p95/最大/最小），
        供人工判断是否需要临时调紧做一次细看。
+   P. 目录期「待定」占位符回填进度（--pending；常规运行与 --quick 都会顺带报告）
+        背景：五本书实测扫出 **182 组**"目录早译、正文标题晚译、无人对齐"的重复行
+        不一致（how-to-devalue 95 / nwtrs 55 / storyscience 30 / storydeal 2；
+        statusgame 那 6 组已修完归零）。根因不是忘了对齐，而是**目录期根本不该做
+        决策**——标题是凝练的名词短语，没有上下文时无从判断 CLIMAX 该译"高潮"
+        （叙事术语）还是"顶点"（日常）。
+        协议因此改为：目录期上下文不足时译成「编号 〔待定〕（原文）」，把决策推迟
+        到正文期再回填。本项列出所有尚未回填的占位符，**全书完成前必须为 0**。
+        ⚠ 故意**不计入退出码**：翻译途中它本来就该非零，gating 会逼着 AI 在目录期
+        "为了清零"而硬译，等于把原缺陷原样装回来。
+        G / H 遇到含占位符的组会**整体跳过**（分歧是预期状态），否则机制上线即
+        自锁——两者都参与退出码计算。
+        格式为何是「〔待定〕（原文）」：〔待定〕是汉字 → I1 不报整行未译；英文放进
+        全角括号 → I2 判定前会剥掉括号跨度，不报行内残留（目录长标题英文词数
+        轻松 ≥8）；保留原词便于回填时精确定位；行结构不变故不影响对齐与 MCP blocks。
 
 ════════════════════════════════════════════════════════════════════════
 例外登记：books/<slug>/.scan-exceptions
@@ -188,6 +203,50 @@ CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 SEP_RE = re.compile(r"[\s\u2010-\u2015\-]+")            # 空白 / 各种连字符
 BOOKMARK_TRIM = "《》〈〉「」『』“”\"'‘’ \t"
+
+# ────────────────────────────────────────────────────────────────────────
+# 【2026-12-12 新增】目录期「待定」占位符
+# ────────────────────────────────────────────────────────────────────────
+#
+# 触发原因（真实缺陷）：五本书扫出 182 组"目录早译、正文标题晚译、无人对齐"的
+# 重复行不一致（how-to-devalue 95 / nwtrs 55 / storyscience 30 / storydeal 2）。
+# 根因不是"忘了对齐"，而是**目录期根本不该做决策**：标题是高度凝练的名词短语，
+# 没有上下文时无从判断 CLIMAX 该译"高潮"（叙事术语）还是"顶点"（日常）；目录
+# 行还带编号前缀，格式也没有参照。目录本身几乎不承载信息（读者不会只读目录），
+# 正文标题才是真正被读到的。
+#
+# 所以协议改为：目录期遇到标题类短语，若上下文不足以定稿，就译成占位符
+#
+#     100. 〔待定〕（IDENTIFY THE CLIMAX）
+#
+# 把决策强制推迟到正文期（那时有完整上下文、风格已定、术语表已成型），再回填。
+#
+# 【为什么格式必须是「〔待定〕（原文）」】
+#   · 〔待定〕是汉字 → I1（整行未译：源文是散文而译文无汉字）不会误报。
+#   · 英文原词必须放进**全角括号**：I2（行内残留：译文有汉字但夹 ≥8 连续英文词）
+#     判定前会先剥掉括号跨度（见 PAREN_SPAN，协议本就允许"《中文名》（Original）"
+#     这种括注原文）。目录里有长标题（如 Brummelman, E., Thomaes, S., Nelemans,
+#     S. A., Castro, B. O., Overbeek,）英文词数轻松超过 8，**不括注就会每块误报**。
+#   · 保留英文原词 → 后期回填能精确定位，不用重新查源文。
+#   · 行数、行结构不变 → verify-chunk 的对齐与 MCP blocks 不受影响。
+#
+# 【本脚本要做三件事，缺一不可】
+#   1. G / H 遇到含占位符的组**整体跳过**——目录行是占位符、正文行是正式译文，
+#      必然判为"译文不唯一"，而这正是**预期状态**。若不跳过，机制上线即自锁
+#      （G/H 都参与退出码计算，exit 2 会卡住管线）。
+#   2. 新增 pending_report：列出所有未回填的占位符。全书完成前必须为 0。
+#   3. 该报告**不 gate 退出码**——翻译途中它本来就该非零，gating 会逼着 AI
+#      在目录期"为了清零"而硬译，等于把缺陷原样装回来。
+#
+# 【收尾的兜底】即使 AI 误判了"这行像目录条目"，G/H 仍会在正文期把它抓出来
+# （占位符回填后若与别处不一致照报）。扫描机制就是这层保险。
+PENDING_MARK = "〔待定〕"
+PENDING_RE = re.compile(r"〔待定〕")
+
+
+def has_pending(line: str) -> bool:
+    """这一行译文里是否还留着「〔待定〕」占位符。"""
+    return bool(PENDING_RE.search(line or ""))
 
 # 术语发现模式用 + 常用词判定用：高频英文功能/日常词
 COMMON_WORDS = {
@@ -1098,15 +1157,25 @@ def repeated_line_groups(book_dir: Path, nums: list, min_len: int = 10):
 
 
 def repeated_line_report(book_dir: Path, nums: list, exc, min_len: int = 10):
-    """检查 G：同一源文行的译文是否唯一。返回不一致组数。"""
+    """检查 G：同一源文行的译文是否唯一。返回不一致组数。
+
+    【2026-12-12】含「〔待定〕」占位符的组**整体跳过**：目录行是占位符、正文行是
+    正式译文，必然判为"译文不唯一"，而这正是预期状态（见文件头 PENDING 说明）。
+    不跳过的话机制上线即自锁——G 参与退出码计算，exit 2 会卡住整条管线。
+    这些行的回填进度由 pending_report 负责跟踪。
+    """
     groups = repeated_line_groups(book_dir, nums, min_len)
     reps = {k: v for k, v in groups.items() if len(v) >= 2}
-    div, skipped = [], 0
+    div, skipped, pending_skipped = [], 0, 0
     for k, rows in sorted(reps.items()):
         trs = {}
         for n, ln, s, tr in rows:
             trs.setdefault(tr, []).append((n, ln))
         if len(trs) <= 1:
+            continue
+        # 【2026-12-12】组内任一处是占位符 → 本组归 pending_report 管，G 不问责
+        if any(has_pending(tr) for _n, _ln, _s, tr in rows):
+            pending_skipped += 1
             continue
         # 例外：组内任一处登记过例外，整组放过
         if any(exc.covers(n, ln, rows[0][2]) for n, ln, _s, _t in rows):
@@ -1114,9 +1183,11 @@ def repeated_line_report(book_dir: Path, nums: list, exc, min_len: int = 10):
             continue
         div.append((rows[0][2], rows, trs))
     print("")
-    print("【G 重复行一致性】重复源文行 %d 组；译文不唯一 %d 组%s"
+    print("【G 重复行一致性】重复源文行 %d 组；译文不唯一 %d 组%s%s"
           % (len(reps), len(div),
-             "（另有 %d 组已登记例外）" % skipped if skipped else ""))
+             "（另有 %d 组已登记例外）" % skipped if skipped else "",
+             "（另有 %d 组含〔待定〕占位符，归占位符报告）" % pending_skipped
+             if pending_skipped else ""))
     print("    原理：整行完全相同的源文，出现在不同块时译文理应完全相同。")
     print("    这一类漂移对术语表检查是隐形的（这些行往往根本不是术语）：")
     print("    目录条目 vs 正文标题、重复的栏目名、页眉页脚、重复引语都属此类。")
@@ -1196,7 +1267,12 @@ def _tr_core(t: str) -> str:
 
 def heading_report(book_dir: Path, nums: list, exc, min_core: int = 8,
                    max_line: int = 100):
-    """检查 H：剥掉结构前缀后，同一标题的译文是否唯一。"""
+    """检查 H：剥掉结构前缀后，同一标题的译文是否唯一。
+
+    【2026-12-12】含「〔待定〕」占位符的组整体跳过——与 G 同理：目录行占位符 vs
+    正文标题正式译文，剥前缀后必然不唯一，而这是预期状态（见文件头 PENDING 说明）。
+    H 同样参与退出码计算，不跳过即自锁。
+    """
     groups = {}
     for n, ln, s, t in _line_pairs(book_dir, nums):
         ss = s.strip()
@@ -1207,19 +1283,27 @@ def heading_report(book_dir: Path, nums: list, exc, min_core: int = 8,
             continue
         groups.setdefault(k, []).append((n, ln, ss, _tr_core(t)))
     reps = {k: v for k, v in groups.items() if len(v) >= 2}
-    div = []
+    div, pending_skipped = [], 0
     for k, rows in sorted(reps.items()):
         if len({r[2] for r in rows}) <= 1:   # 整行完全相同 → 属 G 的范围，H 不重复报
             continue
         cores = {r[3] for r in rows}
         if len(cores) <= 1:
             continue
+        # 【2026-12-12】组内任一处是占位符 → 归 pending_report 管，H 不问责。
+        # 直接查 rows[3]（剥前缀后的译核）即可：「〔待定〕」不是结构前缀，
+        # _tr_core 不会把它剥掉，所以标记一定还在核里。
+        if any(has_pending(r[3]) for r in rows):
+            pending_skipped += 1
+            continue
         if any(exc.covers(n, ln, rows[0][2]) for n, ln, _s, _t in rows):
             continue
         div.append((rows[0][2], rows, cores))
     print("")
-    print("【H 标题规范化比对】可比对标题 %d 组；剥前缀后译文不唯一 %d 组"
-          % (len(reps), len(div)))
+    print("【H 标题规范化比对】可比对标题 %d 组；剥前缀后译文不唯一 %d 组%s"
+          % (len(reps), len(div),
+             "（另有 %d 组含〔待定〕占位符，归占位符报告）" % pending_skipped
+             if pending_skipped else ""))
     print("    针对 G 的盲区：目录行「Chapter 22: X」与正文行「X」整行并不相同，")
     print("    G 比不了；H 先剥掉 Chapter N: / Part X: / 1) / 第N章： 再比。")
     for s, rows, cores in div[:20]:
@@ -1344,6 +1428,43 @@ def hik_report(book_dir: Path, nums: list, exc):
     nI = untranslated_report(book_dir, nums, exc)
     nK = identifier_report(book_dir, nums, exc)
     return nH, nI, nK
+
+
+# ────────────────────────────────────────────────────────────────────────
+# P. 目录期「待定」占位符回填进度（2026-12-12 新增）
+# ────────────────────────────────────────────────────────────────────────
+#
+# 为什么需要它：占位符机制把"目录期瞎猜"改成"正文期定稿"，但**必须有人在收尾
+# 时核对有没有漏回填**。否则占位符会悄悄跟着成品走到导出那一步——读者在目录里
+# 看到一串「〔待定〕」，比看到两个不一致的译法更糟。
+#
+# 【不 gate 退出码】翻译途中占位符本来就该非零（目录先于正文）。若 gating，
+# AI 会被逼着在目录期"为了清零"而硬译，等于把原缺陷原样装回来。所以它只报告、
+# 不计入 findings，由人在收尾时读这一段。
+#
+# 判定用"译文行里还有没有〔待定〕"，与 G/H 的跳过逻辑同一口径（同一批行不会
+# 既被 G 跳过又在这里漏报）。
+def pending_report(book_dir: Path, nums: list, top: int = 40):
+    """检查 P：列出所有仍未回填的「〔待定〕」占位符。返回未回填行数。"""
+    rows = []
+    for n, ln, s, t in _line_pairs(book_dir, nums):
+        if has_pending(t):
+            rows.append((n, ln, s.strip(), t.strip()))
+    print("")
+    print("【P 目录期占位符回填】未回填 %d 处" % len(rows))
+    print("    机制：目录期遇到上下文不足以定稿的标题类短语，译成「编号 〔待定〕（原文）」，")
+    print("          登记待裁定；正文期有完整上下文后定稿并回填目录行。")
+    print("    收尾要求：全书完成（导出）前本项必须为 0。若非 0，说明有目录行漏了回填，")
+    print("              成书后读者会在目录里看到〔待定〕——比两个不一致的译法更糟。")
+    for n, ln, s, t in rows[:top]:
+        print("  · chunk-%03d:L%d" % (n, ln))
+        print("        源: %s" % s[:84])
+        print("        译: %s" % t[:84])
+    if len(rows) > top:
+        print("  …（共 %d 处，其余略）" % len(rows))
+    if not rows:
+        print("  ✓ 无未回填的占位符")
+    return len(rows)
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -1865,6 +1986,8 @@ def main() -> int:
                     help="只跑 J+L+M：数字一致性 / 交叉引用一致性 / 行内容量异常")
     ap.add_argument("--index", action="store_true",
                     help="只跑 N：原书索引词条 vs 术语表的覆盖度（集合级）")
+    ap.add_argument("--pending", action="store_true",
+                    help="只跑 P：列出未回填的〔待定〕占位符（目录期占位机制；恒返回 0）")
     ap.add_argument("--quick", action="store_true",
                     help="只跑不依赖术语表的 G+M 组（G H I J K L M）——秒级，适合每块都跑")
     ap.add_argument("--no-jlm", action="store_false", dest="jlm_run",
@@ -1927,9 +2050,15 @@ def main() -> int:
     if args.hik:
         exc_only = Exceptions(book_dir / ".scan-exceptions")
         nH, nI, nK = hik_report(book_dir, nums, exc_only)
+        pending_report(book_dir, nums)      # 只报告，不计入退出码（见其 docstring）
         if args.exit_zero:
             return 0
         return 2 if (nH or nI or nK) else 0
+
+    if args.pending:
+        # 单跑 P：只看占位符回填进度。恒返回 0——它不是"错误"，是待办清单。
+        pending_report(book_dir, nums)
+        return 0
 
     if args.jlm:
         exc_only = Exceptions(book_dir / ".scan-exceptions")
@@ -1954,6 +2083,9 @@ def main() -> int:
         nH, nI, nK = hik_report(book_dir, nums, exc_only)
         nJ, nL, nM = jlm_report(book_dir, nums, exc_only,
                                 args.volume_low, args.volume_high)
+        # 【2026-12-12】占位符进度一并报告（不计入 tot）：--quick 是每块都跑的，
+        # AI 需要随时看到"还欠多少条回填"，否则漏回填要到收尾才发现。
+        pending_report(book_dir, nums)
         tot = nG + nH + nI + nK + nJ + nL + nM
         print("")
         print("=" * 62)
@@ -2136,6 +2268,10 @@ def main() -> int:
         nJ, nL, nM = jlm_report(book_dir, nums, exc,
                                 args.volume_low, args.volume_high)
 
+    # ── P. 目录期占位符回填进度（2026-12-12 新增）──
+    # 故意不计入 findings：翻译途中它本来就该非零，gating 会逼着 AI 在目录期硬译。
+    nP = pending_report(book_dir, nums)
+
     findings = (len(r["tier1"]) + len(r["forbidden"]) + len(diverge)
                 + len(self_contra) + nG + nH + nI + nK + nJ + nL + nM)
     print("")
@@ -2154,6 +2290,8 @@ def main() -> int:
     if r["tier2"]:
         print("另有 Tier 2 %d 条术语待对表（不计入退出码；--strict-all 可计入）"
               % len(r["tier2"]))
+    if nP:
+        print("另有 %d 处〔待定〕占位符未回填（不计入退出码；全书完成前必须清零）" % nP)
     print("=" * 62)
 
     if args.exit_zero:
