@@ -41,6 +41,16 @@ If you prefer not to use MCP, manual mode (paste chunk source text by hand) is a
 
 A custom Agent mode for DeepSeek Harness (dsh 0.2.x): chunked whole-book translation with cross-session persistent glossary and memory capsule, independent review subagent, consistency scanning, and scripted verification. Designed for long-form translation fed by Calibre's chunk-by-chunk segmentation.
 
+### Design stance: autonomous, but not out of control
+
+One of this project's defining features is that the AI agent **translates, decides and advances on its own** — an entire book can run unattended (see Goal mode below). But autonomy is not licence: a human can **step in at any moment** — inspect progress, audit the process, give new instructions, or overrule a decision.
+
+**The relationship between the AI and the human is relatively equal.** It is neither "human commands, AI executes" nor "AI decides, human rubber-stamps". It is closer to two colleagues: the AI does most of the driving and owns its judgements, while the human steps in at the critical points to correct course and supply intent. The AI's judgements are written to reports.md for review; the human's instructions are written to memory.md and become standing constraints. Both directions leave a trail — each can see what the other did and why.
+
+**Precisely because the AI's authority is large, the process must be audited again and again.** Large authority means it decides term renderings, adjudicates review findings, judges whether a retrospective change is warranted, and decides when to move to the next chunk — all things it should do, but also a great many opportunities to "improvise". That is the single reason the protocol carries checks that look tedious (three verify runs per chunk, cross-chunk consistency scans, the hash ledger, the landed check, protocol lint): **observability for high authority**. Every one of them traces back to a real incident where the AI did, in fact, improvise.
+
+**Translation can be paused and resumed at any time.** All state lives in files (`progress.md`, `memory.md`, `glossary.md`, `hashes.tsv`, the four-layer translation directories), not in the conversation context, so stopping at any moment loses nothing and the next session simply continues. **You can also swap models mid-book** — run a strong model over the first few dozen chunks to calibrate terminology, then switch to a cheaper one for volume, or switch back for a hard chunk. The book's state is the files, not some model's memory.
+
 ## Prerequisites (Calibre + chunking)
 
 1. Install [Calibre](https://calibre-ebook.com/).
