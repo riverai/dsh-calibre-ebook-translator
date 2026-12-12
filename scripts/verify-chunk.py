@@ -33,11 +33,27 @@ verify-chunk.py — 单块译文的结构/标点/格式合规校验（只读，�
   结构：行数 / 非空块数 / 逐行空行模式
   标点：en dash 数目 + 逐行位置对应（– → ——）
         引号方向可能颠倒（WARN：”汉“ 模式——可能是连词夹引语，也可能真颠倒）
+  占位符：{{...}} 逐 ID 计数与逐行位置（漏一个/多一个/错位一律 FAIL）
   格式：无 ASCII 直引号 / 无全角斜杠 / 无字面 \n / 无 markdown
         无 BOM / 无 tab / 无行尾空格
         引号嵌套（内层须用全角单引号 ‘’）
   对照：草稿→成品改动行数 / 审校稿→成品逐字一致
   断言：应存在 / 应已删除（仅单块模式）
+
+占位符检查为什么是 FAIL 而不是 WARN（2026-12-12）：
+  占位符是 Calibre 转换器留下的锚点（图片/链接等不可译对象）。oz chunk-035 L45
+  源文 7 个 {{id_...}}、草稿只有 6 个，漏了 {{id_00006}}——靠独立审校才抓出来，
+  当时的 verify-chunk 完全没查。漏一个在成书后就是**硬伤**：该图片/链接会丢失
+  或错位，而正文读起来完全正常，所以人和审校都极易漏掉。
+  它不是文体选择，不存在"合理变体"，所以不需要人工裁定，直接判 FAIL。
+  判定是**逐 ID 计数**而非只比总数：漏 {{id_00006}} 的同时某处重复了
+  {{id_00000}}，总数恰好相等，只比总数会判 PASS。
+  匹配用通用形态 {{...}} 而非写死 {{id_NNNNN}}：六本书普查 171 处全部是 id_ 形态，
+  但写死会让转换器换前缀后**静默失效**（不报任何错），而静默失效正是本检查
+  要防的那类事故。通用形态在六本书上零误伤。
+  不设例外通道：.verify-exceptions 只豁免 en dash，给占位符开例外等于允许
+  "这个块可以丢图"，与该文件的语义不符。
+  源文与译文都没有占位符时不产生检查项，避免给每块白加一行 PASS 噪音。
 
 WARN 的可见性（重要，防止调用方过滤输出时丢弃）：
   WARN（如"译文多出破折号，需人工裁定"）不改变退出码、不计入 FAIL，
@@ -69,7 +85,27 @@ import argparse
 import os
 import re
 import sys
+from collections import Counter
 from pathlib import Path
+
+
+# ── 转换器占位符识别 ──────────────────────────────────────
+#
+# 匹配 `{{...}}`（内部 ≤40 字符、不含花括号），而不是写死 `{{id_NNNNN}}`。
+#
+# 为什么不写死 id_：六本书普查 171 处占位符**全部**是 {{id_NNNNN}}，看起来写死
+# 也够用——但写死会让未来的新形态**静默漏检**，而"静默漏检"正是本检查要防的
+# 那类事故。转换器只要换一个前缀（id_ → ref_ / img_），写死的版本就会全部
+# 失效且不报任何错。通用形态的代价只是可能误伤正文里形如 {{x}} 的罕见写法
+# （六本书零命中），换来的是不会静默失效。
+PH_RE = re.compile(r"\{\{[^{}]{0,40}\}\}")
+
+
+def _fmt_ph(counter: "Counter") -> str:
+    """把占位符计数渲染成一行紧凑文本，用于 FAIL 明细。"""
+    if not counter:
+        return "无"
+    return " ".join("%s×%d" % (k, v) for k, v in sorted(counter.items()))
 
 
 # ── 例外文件读取 ──────────────────────────────────────────
@@ -232,6 +268,57 @@ def verify_chunk(root: Path, slug: str, chunk: int,
             check("en dash 位置", True, "OK")
         if pos_warn:
             warns.append(f"en dash 位置: 译文多出 {' '.join(pos_warn)}（需人工裁定）")
+
+    # ── 3b) 转换器占位符完整性（FAIL 级；2026-12-12 新增）──
+    #
+    # 触发事故：oz chunk-035 L45 源文有 7 个 {{id_...}}、草稿只有 6 个，漏了
+    # {{id_00006}}——**靠独立审校抓出来的，verify-chunk 完全没查**。占位符是
+    # Calibre 转换器留下的锚点（对应图片/链接等不可译对象），漏一个或错一个
+    # 在成书后就是**硬伤**：该图片/链接会丢失或错位，而正文读起来完全正常，
+    # 所以人和审校都极易漏掉。
+    #
+    # 为什么必须逐 ID 而不只比总数：漏 {{id_00006}} 的同时若某处重复了
+    # {{id_00000}}，总数恰好相等，只比总数会判 PASS。逐 ID 计数才能覆盖
+    # "漏一个 + 多一个"的对冲。
+    #
+    # 为什么是 FAIL 而不是 WARN：占位符不是文体选择，不存在"合理变体"——
+    # 源文有 7 个锚点，译文就该有 7 个，且 ID 一一对应。没有任何合法的翻译
+    # 决策会改变它，所以不需要人工裁定，直接判 FAIL。
+    #
+    # 为什么不设例外通道：.verify-exceptions 只豁免 en dash（见 load_exceptions）。
+    # 给占位符开例外等于允许"这个块可以丢图"，与该文件的语义不符。
+    s_ph = Counter(PH_RE.findall(s_txt))
+    f_ph = Counter(PH_RE.findall(f_txt))
+    if s_ph or f_ph:
+        missing_ph = s_ph - f_ph          # 源文有、译文没有 → 漏译
+        extra_ph = f_ph - s_ph            # 译文有、源文没有 → 擅加/错位
+        if missing_ph or extra_ph:
+            parts = []
+            if missing_ph:
+                parts.append("漏译 %s" % _fmt_ph(missing_ph))
+            if extra_ph:
+                parts.append("多出 %s" % _fmt_ph(extra_ph))
+            check("占位符逐 ID 一致 (src=%d / %s=%d)" % (sum(s_ph.values()), tgt_label,
+                                                       sum(f_ph.values())),
+                  False, "；".join(parts))
+        else:
+            check("占位符逐 ID 一致 (src=%d / %s=%d)" % (sum(s_ph.values()), tgt_label,
+                                                       sum(f_ph.values())),
+                  True, "OK")
+        # 逐行定位：总数对不上时，把出问题的行号也列出来，省得人工再翻
+        if missing_ph or extra_ph:
+            bad_lines = []
+            if len(s_lines) == len(f_lines):
+                for i, (a, b) in enumerate(zip(s_lines, f_lines), 1):
+                    if Counter(PH_RE.findall(a)) != Counter(PH_RE.findall(b)):
+                        bad_lines.append(i)
+            if bad_lines:
+                check("占位符逐行位置一致", False,
+                      "不一致行: " + ",".join(map(str, bad_lines)))
+            elif len(s_lines) != len(f_lines):
+                # 行数本身就不等时（"行数一致"项已 FAIL），逐行定位无意义
+                pass
+    # 源文与译文都没有占位符时：不产生任何检查项——避免给每块白加一行 PASS 噪音。
 
     # ── 4) 格式卫生 ──
     check("无 ASCII 直引号", '"' not in f_txt, "引号须为中文全角")

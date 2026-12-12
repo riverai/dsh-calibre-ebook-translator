@@ -70,7 +70,24 @@ This plugin is not just a prompt — it ships with a Python tool chain forged by
 
 ### verify-chunk.py — structural/punctuation/format verification (run 3x per chunk)
 
-Mandatory safety net for every chunk, run at three checkpoints: after drafting (`-t draft`), after review edits (`-t review`), and after copying to final (default). 16 checks with **FAIL/WARN tiering**: structural alignment (line count, block count, blank pattern), en-dash check (source has dash but translation doesn't = FAIL; extra dash = WARN), format hygiene (no ASCII quotes, no markdown, no BOM, no tabs), quote nesting/direction checks, draft→final identity, assertions. WARN must be individually adjudicated — never ignored.
+Mandatory safety net for every chunk, run at three checkpoints: after drafting (`-t draft`), after review edits (`-t review`), and after copying to final (default). **FAIL/WARN tiering**: structural alignment (line count, block count, blank pattern), en-dash check (source has dash but translation doesn't = FAIL; extra dash = WARN), converter placeholder integrity (new in v1.7, see below), format hygiene (no ASCII quotes, no markdown, no BOM, no tabs), quote nesting/direction checks, draft→final identity, assertions. WARN must be individually adjudicated — never ignored.
+
+#### Converter placeholder integrity (new in v1.7)
+
+Placeholders (`{{id_00006}}` and similar) are anchors Calibre left for **images, links and other non-translatable objects**. Dropping or misplacing one is a hard defect in the finished book — the image or link is lost or displaced while the **prose still reads perfectly**, which is why both humans and reviewers miss it easily.
+
+**Real incident**: oz chunk-035 L45 had 7 `{{id_...}}` in the source and 6 in the draft, missing `{{id_00006}}` — **caught only by the independent review; verify-chunk did not check it at all**. It was verified at the time by a throwaway `chk32ph.py`-style script, and a throwaway script is not part of the three-run flow, so it is forgotten as soon as it is written and nobody runs it next time.
+
+**Four design decisions**:
+
+1. **Per-ID counting, not totals** — dropping `{{id_00006}}` while duplicating `{{id_00000}}` elsewhere leaves the totals equal, and a totals-only check would pass (verified with a test case).
+2. **Unconditional FAIL, not WARN** — a placeholder is not a stylistic choice; there is no "legitimate variant", so no human adjudication is needed.
+3. **Generic `{{...}}` shape rather than hard-coding `{{id_NNNNN}}`** — all 171 placeholders across six books are id_-shaped, but hard-coding means a converter prefix change would **silently disable** the check (no error at all), and silent failure is exactly the class of incident this check exists to prevent. The generic shape has zero false positives on the six books.
+4. **No exception channel** — `.verify-exceptions` only waives en dashes; opening it to placeholders would amount to permitting "this chunk may lose an image".
+
+**A chunk with no placeholders gets no such check item**, so nothing is added to the noise.
+
+**Measured**: the new check found a previously unnoticed real problem in how-to-devalue chunk-088 — source L13 embeds a full duplicate of L1 (a Calibre merge defect) and the translation rendered it only once, so the placeholders went 6 → 3. That chunk already had 3 FAILs (line count, block count, ASCII quotes); the new check makes the picture complete.
 
 ### apply-edits.py — precision batch-edit tool (the only approved edit path)
 
