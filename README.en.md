@@ -93,6 +93,29 @@ Placeholders (`{{id_00006}}` and similar) are anchors Calibre left for **images,
 
 All batch edits **must** go through this tool. Uniqueness assertion (exactly once or batch rollback), occurrence column (empty/all/k), batch-conflict precheck (two edits sharing old_string rejected — stems from a real silent-no-op incident), quote-glyph trap protection, `--fix-quotes`, and retroactive dual-write (same TSV to both translations/ and .review.txt).
 
+#### `--verify` landed check (new in v2.0)
+
+    python apply-edits.py <target> --verify <tsv>
+
+**Read-only, never modifies the file.** It reports per TSV item whether the change is actually present in the target, in three states:
+
+| State | Meaning | Action |
+|---|---|---|
+| **LANDED** | old gone, new present | Confirmed |
+| **NOT LANDED** | new absent | **Missed** — must be resubmitted |
+| **SUSPECT** | new present but old still there | Incomplete (only one occurrence changed, or the old wording survives elsewhere) — needs a look |
+
+**Why it has to exist**: oz chunk 020–024 lost **5 accepted review items** (2 in chunk 020 「金帽子→金冠」; 3 in chunk 022 — 「掰回→扳回」, 「整回了原来的模样→恢复成原来的样子」, 「她自己重逢老友→她自己也因为和老朋友重逢」). The causal chain: chunk 022 received four versions of the review list → four TSVs were built → one batch had a single mismatched `old` and **rolled back entirely** → the rebuild **only fixed the reported line and dropped the other three in that batch** → and afterwards **nothing compared the list against the file**.
+
+**Note that the last step is the real hole**: verify-chunk.py checks structure, punctuation and format only — it **knows nothing about the adjudication list**, so "the reviewer accepted 17 items and only 12 landed" is permanently invisible to it. Even with no rollback at all, splitting the work into several batches leaves nothing to confirm that every item landed.
+
+**Discipline**:
+- After **all** batches are applied, run `--verify` against **each** TSV you built; NOT LANDED and SUSPECT must both reach zero before copying to the final.
+- **A rolled-back batch applied NONE of its edits** — so after a rollback, **rebuild the whole TSV from the ORIGINAL adjudication list**, never just patch the reported line.
+- Verify against the **original adjudication list**, not against what you think you just did.
+
+**Why checking `new` alone is not enough**: if an `old` occurs several times (because `all`/`k` was used, or a later edit restored it), looking only at `new` would report it as landed; the surviving `old` is the unreliable signal.
+
 ### glossary-append.py — glossary maintenance tool
 
 Seven subcommands: append, edit, edit-note, add-row, deprecate, lint, normalize. Pipe sanitization (| → ／), parser rejoin (>5 columns rejoined back into notes), note micro-syntax (候选/勿用/订正/源文/废弃), structural-vs-style error separation in lint.

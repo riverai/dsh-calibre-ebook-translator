@@ -10,7 +10,24 @@ apply-edits.py — 精确编辑工具（唯一性断言 + 批量替换）
 用法：
     python apply-edits.py <target_file> <edits_tsv>      # TSV 批量精确编辑（唯一性断言）
     python apply-edits.py <target_file> --fix-quotes     # ASCII 双引号 → 全角 “ ”
+    python apply-edits.py <target_file> --verify <edits_tsv>   # 落地核对：只读，不改文件
     （--fix-quotes 只动 ASCII 双引号，保留英文撇号如 Swann's Way；引号嵌套请用 TSV 逐条处理）
+
+⚠ 落地核对（--verify）——为什么必须有它（2026-12-12 新增）
+    真实事故：oz chunk 020–024 共 **5 处采纳项未落地**（chunk 020「金帽子→金冠」2 处；
+    chunk 022 的「掰回→扳回」「整回了原来的模样→恢复成原来的样子」「她自己重逢老友→
+    她自己也因为和老朋友重逢」3 处）。根因链：
+      1) chunk 022 收到 4 个版本的审校清单（10:00 初稿 / 10:19 修订 / 26 条最终 / 17 条最终）；
+      2) 分批建了 4 个 TSV，其中 _edits022b.tsv 有 1 条 old 不匹配 → **整批回滚**；
+      3) 重建时**只补了报错那一条，把同批另外 3 条丢掉了**；
+      4) 而每批 apply 之后**没有对照原清单逐条清点**——这才是真正的大洞。
+    注意第 4 点：**即使完全没有回滚，只要分成多批，就没有任何检查确认每一条都落地了**。
+    step 9 之后跑的 verify-chunk.py 只查结构/标点/格式，它**不知道裁定清单里有什么**，
+    所以"审校采纳了 17 条、实际只落地 12 条"这类缺口它永远看不见。
+    --verify 就是补这个洞：对同一份 TSV 逐条判断"这条改动是否真的在文件里"，
+    三个状态——LANDED / NOT LANDED（new 不存在）/ SUSPECT（new 在但 old 也还在）。
+    用法：所有批次 apply 完之后，对每一份 TSV 跑一次 --verify，NOT LANDED 与 SUSPECT
+    都必须清零。它是只读的，绝不修改文件。
 
 编辑清单格式（TSV，制表符分隔，UTF-8）：
     旧串	新串	说明	[出现次序]
@@ -167,6 +184,53 @@ def fix_quotes(text: str) -> tuple[str, int, int]:
     return new, n, new.count("\u0022")
 
 
+def verify_landed(target: Path, tsv_path: Path) -> int:
+    """落地核对（只读）：逐条判断 TSV 里的改动是否真的出现在目标文件里。
+
+    判定（按可靠性排序）：
+      LANDED      old 已不存在，new 存在            → 这条确定落地了
+      NOT LANDED  new 不存在                          → **漏了**，必须重提
+      SUSPECT     new 存在，但 old 也还在             → 落地不彻底（可能只改了一处、
+                                                       或别处还留着旧写法），须人工看
+    为什么不能只判 new 在不在：一条 old 若在文件里出现多次（apply 当时用了 all/k，
+    或后期又被别处改回），只查 new 会误判为落地。old 仍在就是不可靠信号。
+
+    返回值：NOT LANDED + SUSPECT 的条数（0 = 全部落地）。
+    """
+    t = target.read_text(encoding="utf-8")
+    edits = load_edits(tsv_path)
+    print(f"=== 落地核对：{target.name} ← {tsv_path.name}（只读）===")
+    if not edits:
+        print("  编辑清单为空，无可核对。")
+        return 0
+    n_ok = n_missing = n_suspect = 0
+    for i, (old, new, note, _occ) in enumerate(edits, 1):
+        has_old = old in t
+        has_new = new in t
+        if not has_old and has_new:
+            status, n_ok = "LANDED    ", n_ok + 1
+        elif not has_new:
+            status, n_missing = "NOT LANDED", n_missing + 1
+        else:
+            status, n_suspect = "SUSPECT   ", n_suspect + 1
+        if status != "LANDED    ":
+            print(f"  [{status}] #{i} {note}")
+            if status == "NOT LANDED":
+                print(f"             期望出现的新串未找到: {new[:60]}")
+            else:
+                print(f"             旧串仍在文件中: {old[:60]}")
+                print(f"             （落地不彻底：可能只改了一处，或别处仍留着旧写法）")
+    print(f"\n  合计 {len(edits)} 条：LANDED {n_ok}，NOT LANDED {n_missing}，SUSPECT {n_suspect}")
+    if n_missing or n_suspect:
+        print("  ⚠ 未清零。必须对照【原裁定清单】逐条重提——不是只补报错那一条。")
+        print("    整批回滚后重提尤其危险：同批里没报错的编辑可能已随回滚一起消失。")
+        print("    （oz chunk 020–024 的 5 处漏改就是这样发生的：1 条报错 → 只补 1 条，")
+        print("      同批另外 3 条被丢掉，而事后没有任何检查发现。）")
+    else:
+        print("  ✓ 全部落地。")
+    return n_missing + n_suspect
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -175,10 +239,23 @@ def main() -> int:
 
     # 用法 1: python apply-edits.py <target_file> <edits_tsv>
     # 用法 2: python apply-edits.py <target_file> --fix-quotes
+    # 用法 3: python apply-edits.py <target_file> --verify <edits_tsv>
+    if len(sys.argv) == 4 and sys.argv[2] == "--verify":
+        target = Path(sys.argv[1])
+        tsv = Path(sys.argv[3])
+        if not target.is_file():
+            print(f"错误: 目标文件不存在: {target}")
+            return 2
+        if not tsv.is_file():
+            print(f"错误: 编辑清单不存在: {tsv}")
+            return 2
+        return 0 if verify_landed(target, tsv) == 0 else 1
+
     if len(sys.argv) != 3:
         print("用法:")
         print("  python apply-edits.py <target_file> <edits_tsv>")
         print("  python apply-edits.py <target_file> --fix-quotes")
+        print("  python apply-edits.py <target_file> --verify <edits_tsv>")
         return 2
 
     target = Path(sys.argv[1])
