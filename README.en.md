@@ -134,7 +134,35 @@ This plugin is not just a prompt — it ships with a Python tool chain forged by
 
 ### verify-chunk.py — structural/punctuation/format verification (run 3x per chunk)
 
-Mandatory safety net for every chunk, run at three checkpoints: after drafting (`-t draft`), after review edits (`-t review`), and after copying to final (default). **FAIL/WARN tiering**: structural alignment (line count, block count, blank pattern), en-dash check (source has dash but translation doesn't = FAIL; extra dash = WARN), converter placeholder integrity (new in v1.7, see below), format hygiene (no ASCII quotes, no markdown, no BOM, no tabs), quote nesting/direction checks, draft→final identity, assertions. WARN must be individually adjudicated — never ignored.
+Mandatory safety net for every chunk, run at three checkpoints: after drafting (`-t draft`), after review edits (`-t review`), and after copying to final (default). **FAIL/WARN tiering**: structural alignment (line count, block count, blank pattern), en-dash check (source has dash but translation doesn't = FAIL; extra dash = WARN), **syllable-hyphen misuse (new in v2.4, FAIL, see below)**, **exception-claim verification (new in v2.4, FAIL, see below)**, converter placeholder integrity (new in v1.7, see below), format hygiene (no ASCII quotes, no markdown, no BOM, no tabs), quote nesting/direction checks, draft→final identity, assertions. WARN must be individually adjudicated — never ignored. Exceptions live in `.verify-exceptions` (format `NNN:L reason src=U+2014:n,U+2013:n,U+002D:n`) and only for approved translation conventions — never to mask a real error.
+
+#### Syllable-hyphen misuse (new in v2.4)
+
+**Real incident**: the spells in oz chunk-020 — source `“Ep-pe, pep-pe, kak-ke!”` / `“Ziz-zy, zuz-zy, zik!”` split syllables with an ASCII hyphen, and the draft rendered them `“艾普—佩，佩普—佩，卡克—克！”` with 8 U+2014 (em dashes).
+
+**Why the existing check cannot see it at all**: the en-dash check counts U+2013 on the source side and **paired** U+2014 on the translation side. Here the source is U+002D (not counted at all) and the translation has **lone** U+2014 (not paired, so not counted either) — both sides come out zero and the check "passes".
+
+**A crash reproduction proves this is not history**: with those three lines put back to em dashes, the pre-fix verifier reported **16 items, 16 PASS, 0 FAIL**. The defect was invisible, and would be invisible again on the next book.
+
+**Why the rule is this narrow**: the first idea was "any lone U+2014 is an error", and measurement rejected it — six books contain **91 lone U+2014**, nearly all legitimate Chinese connectors (`勇气—儿童小说`, `理想化—贬低—抛弃`, `公元前356—前323年`); a blanket rule would bury the real problem. The check fires only when all three hold on a line:
+
+1. The source line has ≥2 short syllable hyphens (1–4 Latin letters on each side)
+2. The source line has **no** en/em dash at all (excludes lines that are genuinely dashes)
+3. The translation line has ≥2 lone U+2014
+
+**Verified**: **zero false positives** across six books; all three incident lines (L13/L17/L21) caught when oz chunk-020 is restored to the incident state.
+
+#### Exception-claim verification (new in v2.4)
+
+**An exception is a switch that turns off checking for one line.** If the switch is built on a wrong fact, that line is never checked again.
+
+**Real incident**: oz chunk-027's draft had one dash pair too many at L25 (the source has only 1 U+2014), and an exception was registered claiming "the source line has 2 em dashes". Only the review subagent caught it, by reading the source file and counting code points via MCP `get_original`. **Nothing forced the claim to be checked when it was written, and nothing re-checked the exception afterwards.**
+
+**The mechanism now**: every exception must carry the measured counts, and the verifier compares them against the real source line:
+
+    027:25  源文该行 1 个 em dash 作插入语，译文对应 1 处—— src=U+2014:1,U+2013:0,U+002D:0
+
+Any mismatch is a **FAIL**. **Entries without a claim are NOT failed** (otherwise all 36 historical exceptions in oz would explode); they produce an aggregated WARN asking you to add one — and the moment a claim is written, it is machine-verified.
 
 #### Converter placeholder integrity (new in v1.7)
 
@@ -360,10 +388,12 @@ Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Con
 | Group | Checks |
 |---|---|
 | **A report structure** | Every chunk has a section; the adjudication table is seven columns; numbering has no gaps or duplicates |
-| **B progress and memory** | progress covers every chunk; memory has the 用户指令 / 回改 / 待裁定 sections |
+| **B progress and memory** | progress covers every chunk; memory has the 用户指令 / 回改 / 待裁定 sections; **no glued headings** (new in v2.4) |
 | **C ledger stages** | draft / review / final are all snapshotted |
 | **D cross-consistency** | Every chunk number in reports.md / progress.md really exists in translations/ |
 | **E decisions.log** | Presence and field count (format only, never content) |
+
+**Glued headings (new in v2.4)**: memory.md accumulates `## Chunk NNN` glued to the tail of the previous line when an append forgets its leading newline (oz has 15, storydeal 3). Nothing is lost — append-only holds — but machine parsing skips those chunks, **including this lint's own section statistics**, so a "progress is missing a chunk" warning may be a false alarm. The lint reports them explicitly. Headings that are not at line start but are a different level (statusgame's `### Chunk NNN`) are that book's own convention, not a defect.
 
 **Three levels, and why**: the books here span a long time — oz has full reports and a ledger, storyscience uses four-column tables, and nwtrs / storydeal / how-to-devalue have no reports.md at all because they predate the mechanism. Mixing "historical legacy" with "the pipeline actually skipped a step" would bury real problems under a flood of false FAILs on old books. So:
 
@@ -375,7 +405,24 @@ Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Con
 
 **When to run it**: every 10 chunks (alongside the periodic full scan) and before export. A FAIL means the process dropped an action — **go and add the missing trace, do not edit the lint**.
 
-**decisions.log (optional, append-only, five pipe-separated fields: `DATE | chunk | type | decision | reason`)** — records the judgements NO tool can check: why a discovery candidate was NOT registered in the glossary, why a review item was rejected, why a draft was redone. The adjudication table records what was DECIDED; this records what was deliberately NOT done, which is otherwise completely invisible. Its absence on older books is not an error.
+**decisions.log (pipeline step 12d as of v2.5; append-only, five pipe-separated fields: `DATE | chunk | type | decision | reason`)** — records the judgements NO tool can check: why a discovery candidate was NOT registered in the glossary, why a review item was rejected, why a draft was redone, why a 回改 you considered was left alone. The adjudication table records what was DECIDED; this records what was deliberately NOT done, which is otherwise completely invisible — "the AI chose not to register 190 index terms" is currently only a claim, and this file makes it auditable. Its absence on older books is not an error.
+
+**Why `.log` and not `.md`**: technically there is no difference — both are plain text. The difference is the *signal*: `.md` invites the AI to tidy it up (add headings, make a table, split sections), while this file's contract is "one line per record, five fields, append only", the same class as `hashes.tsv`. The `.log` name lowers the chance of that well-meaning tidying, because protocol-lint checks **field count ≥ 5** — add a header row or split it into sections and the check stops working.
+
+**Why a separate file rather than part of memory.md**: protocol step 1 states that memory is re-read at the start of every chunk and **must stay short**. The reasons for declining registration can run to hundreds of lines; folding them into memory would make every chunk's opening re-read heavier and heavier.
+
+#### v2.5: wiring the audit back into the pipeline
+
+A tool, however good, **is not executed without a trigger**. v2.5 closes three gaps, all the same pattern — **the tool and its documentation were written, the trigger was forgotten** (the periodic full scan was lost the same way in v1.4, leaving only the "every 10 chunks" wording in a section heading):
+
+| Gap | Fix |
+|---|---|
+| hash-ledger had **not a single call** anywhere in the 14-step pipeline | Step 4 pins the draft snapshot (which is what makes I2 meaningful); step 10 pins review + final, **with `--findings-file`** (otherwise I6 never runs and the work is wasted); step 12c adds `verify --all` |
+| protocol-lint had no trigger | Step 12c adds `python protocol-lint.py -s <slug>` |
+| Nothing re-pinned the ledger after a 回改 | Retrospective changes gain step (f): re-pin review + final with the reason in `--note` — otherwise the ledger describes a state that no longer exists |
+| Step 9's exception registration never mentioned the `src=` format | Added, with the explicit instruction not to write the counts from memory but to read the source line and count code points |
+
+Those 5 late fixes in oz had to be pinned into the ledger **by hand** afterwards (seq 84–87); with this in the 回改 procedure the trail is complete as it happens.
 
 ## License
 

@@ -90,7 +90,6 @@ from pathlib import Path
 
 
 # ── 转换器占位符识别 ──────────────────────────────────────
-#
 # 匹配 `{{...}}`（内部 ≤40 字符、不含花括号），而不是写死 `{{id_NNNNN}}`。
 #
 # 为什么不写死 id_：六本书普查 171 处占位符**全部**是 {{id_NNNNN}}，看起来写死
@@ -99,6 +98,40 @@ from pathlib import Path
 # 失效且不报任何错。通用形态的代价只是可能误伤正文里形如 {{x}} 的罕见写法
 # （六本书零命中），换来的是不会静默失效。
 PH_RE = re.compile(r"\{\{[^{}]{0,40}\}\}")
+
+
+# ── 音节切分连字符误用识别（2026-12-13 新增）─────────────────
+#
+# 【真实事故：oz chunk-020 咒语】源文 L13/L17/L21 是
+#     “Ep-pe, pep-pe, kak-ke!” / “Hil-lo, hol-lo, hel-lo!” / “Ziz-zy, zuz-zy, zik!”
+# 音节间用 ASCII hyphen (U+002D) 切分；草稿译成了
+#     “艾普—佩，佩普—佩，卡克—克！”
+# 用了 8 个 U+2014（EM DASH）。**verify-chunk 16 项全 PASS、0 FAIL，完全没看见。**
+#
+# 为什么现有检查看不见：en dash 检查数的是源侧 U+2013 与译侧成对的 U+2014 U+2014。
+# 这里源文是 U+002D（根本不参与）、译文是**落单的** U+2014（不成对，也数不到），
+# 于是两侧计数都是 0，检查"通过"。这是结构性盲区，不是配置问题。
+#
+# 【为什么不能简单地"落单 U+2014 一律 FAIL"】
+# 六本书实测：译文里落单的 U+2014 有 91 处，绝大多数是**合法**的中文连接号——
+#   勇气—儿童小说 / 理想化—贬低—抛弃 / 平衡—扰乱—平衡 / 公元前356—前323年
+# 一刀切会误伤 91 处，把真问题淹掉。
+#
+# 【判据为什么是这样】
+# 真正的误用特征是"**音节切分被译成了破折号**"：源文一行里有多个短音节连字符
+# （Ep-pe / zuz-zy），且源文该行**没有任何 en/em dash**（排除本身就是破折号的行），
+# 而译文该行出现了**同样多个落单** U+2014。三条同时成立才判 FAIL：
+#   · 源文该行 ≥2 个短音节连字符（两侧各 1-4 个拉丁字母）
+#   · 源文该行无 U+2013 / U+2014（否则那是破折号对应，不是音节切分）
+#   · 译文该行落单 U+2014 ≥2 个
+# 验证：六本书 0 误伤；把 oz chunk-020 复原成事故现场后 L13/L17/L21 三行全部命中。
+#
+# 【为什么是 FAIL 而不是 WARN】
+# 源文是 U+002D 就该译成 U+002D（或全角 U+FF0D），没有任何合法体例会把音节
+# 切分译成破折号——破折号在中文里是插入语/转折标记，读起来完全不是那个意思。
+# 不存在"合理变体"，所以不需要人工裁定。
+SYL_RE = re.compile(r"\b[A-Za-z]{1,4}-[A-Za-z]{1,4}\b")
+ODD_DASH_RE = re.compile(r"\u2014+")
 
 
 def _fmt_ph(counter: "Counter") -> str:
@@ -124,11 +157,49 @@ def _fmt_ph(counter: "Counter") -> str:
 #   · 仅当该行的 en dash 不对应属"已批准的翻译体例"时才登记（如文学名句用通行译本）。
 #   · 不得用于掩盖译者真正擅加/遗漏的破折号——那是错误，不是例外。
 #   · 每条例外必须有明确的人类可读原因。
+#   · 【2026-12-13 新增】必须附**码位实测声明**，格式：
+#         src=U+2014:1,U+2013:0,U+002D:0
+#     脚本会拿它与源文该行的真实计数逐项比对——**声明与实测不符即 FAIL**。
+#
+# 【为什么需要这条（oz chunk-027 事故）】
+#   chunk-027 草稿 L25 多写了一组"——"（源文只有 1 个 U+2014），当时却在
+#   .verify-exceptions 里登记"源文该行 2 个 em dash"，用例外记录把错误盖住了。
+#   最后是审校子代理做了事实核验（查源文文件 + MCP get_original 码位）才发现。
+#   根因不是"AI 存心造假"，而是**例外登记全凭记忆、没有任何机器核验**：
+#   登记那一刻没有强制它去看源文，事后也没有任何检查去复核这条例外。
+#   这让验证**永久失效**——一条基于错误事实的例外，会让该行此后永远不再被检查。
+#
+# 【为什么是 FAIL 而不是 WARN】
+#   例外是"关掉某行的检查"的开关，开关本身建立在错误事实上，等于这一行从此
+#   裸奔。这与"占位符漏一个"同级——不是文体选择，是事实错误，不需人工裁定。
+#
+# 【向后兼容】
+#   没有 src= 声明的旧例外**不会**被判 FAIL（否则 oz 那 36 条历史例外全部爆炸），
+#   而是给一条聚合 WARN 提示补上实测声明。声明一旦写上，就立即受机器核验。
 #
 # 示例:
 #   # chunk-009 L5: 马克思《共产党宣言》开篇
-#   009:5  采用中央编译局通行中译本，标点随译本
+#   009:5  采用中央编译局通行中译本，标点随译本 src=U+2014:0,U+2013:1,U+002D:0
 #
+# 声明语法的机器可读形式: src=U+2014:<n>,U+2013:<n>,U+002D:<n>（可只写关心的码位）
+CLAIM_RE = re.compile(r"src=((?:U\+[0-9A-Fa-f]{4}:\d+)(?:,U\+[0-9A-Fa-f]{4}:\d+)*)")
+
+
+def parse_claim(reason: str) -> dict:
+    """从例外原因里抽出码位声明 {码位整数: 声称计数}；没有声明返回 {}。"""
+    m = CLAIM_RE.search(reason)
+    if not m:
+        return {}
+    out = {}
+    for item in m.group(1).split(","):
+        cp, _, n = item.partition(":")
+        try:
+            out[int(cp[2:], 16)] = int(n)
+        except ValueError:
+            continue
+    return out
+
+
 def load_exceptions(book_dir: Path) -> dict[str, str]:
     """读取 books/<slug>/.verify-exceptions，返回 { 'NNN:L': '原因' }。"""
     exc_file = book_dir / ".verify-exceptions"
@@ -238,6 +309,45 @@ def verify_chunk(root: Path, slug: str, chunk: int,
         f_lines[i - 1].count("\u2014\u2014") for i in exc_lines if i <= len(f_lines))
     exc_note = f"（扣除例外 {len(exc_lines)} 行）" if exc_lines else ""
 
+    # ── 3d) 例外登记的码位声明核验（2026-12-13 新增；见文件头 CLAIM_RE 处的完整论证）──
+    # 例外是"关掉某行检查"的开关。开关若建立在错误事实上，该行从此裸奔——
+    # oz chunk-027 就是这样被盖住的（登记"源文 2 个 em dash"，实测只有 1 个）。
+    # 现在登记时必须写 src=U+2014:n,U+2013:n,U+002D:n，脚本拿它与源文该行
+    # 真实计数逐项比对，不符即 FAIL。旧例外没有声明 → 聚合 WARN 提示补上。
+    claim_bad = []
+    claim_missing = 0
+    for k, reason in all_exc.items():
+        if not k.startswith(f"{nn}:"):
+            continue
+        try:
+            ln = int(k.split(":")[1])
+        except ValueError:
+            continue
+        if ln > len(s_lines):
+            continue
+        claim = parse_claim(reason)
+        if not claim:
+            claim_missing += 1
+            continue
+        src_line = s_lines[ln - 1]
+        wrong = []
+        for cp, claimed in claim.items():
+            actual = src_line.count(chr(cp))
+            if actual != claimed:
+                wrong.append(f"U+{cp:04X} 声称 {claimed} 实测 {actual}")
+        if wrong:
+            claim_bad.append(f"L{ln}: " + "；".join(wrong))
+    if claim_bad:
+        check("例外登记的码位声明与源文实测一致", False,
+              "例外基于错误事实，该行此后不再被检查（等于永久失效）："
+              + " ".join(claim_bad)
+              + " —— 请实读源文该行、重新数过再登记")
+    if claim_missing:
+        warns.append(
+            f"chunk-{nn} 有 {claim_missing} 条例外未附码位实测声明"
+            f"（格式 src=U+2014:n,U+2013:n,U+002D:n）——"
+            f"无声明即无核验，登记时请实读源文该行后补上")
+
     if s_dash == f_dash:
         check(f"en dash 数目 (src={s_dash} / fin={f_dash}){exc_note}",
               True, "OK")
@@ -319,6 +429,28 @@ def verify_chunk(root: Path, slug: str, chunk: int,
                 # 行数本身就不等时（"行数一致"项已 FAIL），逐行定位无意义
                 pass
     # 源文与译文都没有占位符时：不产生任何检查项——避免给每块白加一行 PASS 噪音。
+
+    # ── 3c) 音节切分连字符误用（2026-12-13 新增；见文件头 SYL_RE 处的完整论证）──
+    # 判据三条件同时成立才 FAIL：源文该行 ≥2 个短音节连字符 + 源文该行无 en/em dash
+    # + 译文该行落单 U+2014 ≥2 个。六本书 0 误伤；oz chunk-020 事故现场三行全命中。
+    # 译文无落单 U+2014 时不产生检查项——避免给每块白加一行 PASS 噪音。
+    if len(s_lines) == len(f_lines):
+        syl_bad = []
+        for i, (a, b) in enumerate(zip(s_lines, f_lines), 1):
+            n_syl = len(SYL_RE.findall(a))
+            if n_syl < 2:
+                continue
+            if "\u2013" in a or "\u2014" in a:      # 源文本身是破折号/连接号，不算音节切分
+                continue
+            n_odd = sum(1 for m in ODD_DASH_RE.findall(b) if len(m) % 2)
+            if n_odd >= 2:
+                syl_bad.append(f"L{i}(音节切分 {n_syl} / 落单—{n_odd})")
+        if syl_bad:
+            check("音节切分连字符未被误译为破折号", False,
+                  "源文用 ASCII 连字符切分音节，译文却用了落单的 U+2014："
+                  + " ".join(syl_bad)
+                  + " —— 音节切分须译作 ASCII 连字符 (U+002D) 或全角 U+FF0D，"
+                    "破折号在中文里是插入语/转折标记，含义完全不同")
 
     # ── 4) 格式卫生 ──
     check("无 ASCII 直引号", '"' not in f_txt, "引号须为中文全角")

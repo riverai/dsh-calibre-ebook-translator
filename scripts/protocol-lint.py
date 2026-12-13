@@ -241,6 +241,26 @@ def check_memory(d: Path):
         warns.append("无 memory.md —— 记忆胶囊从未建立")
         return fails, warns, infos
     heads = [l.strip() for l in lines if l.startswith("## ")]
+
+    # 标题粘连（oz 实测 15 处）：`## Chunk NNN` 粘在上一段行尾，
+    # 原因是追加时没在开头加换行。内容没丢（append-only 完好），但机器解析
+    # 受损——**本 lint 自己就按 `^## Chunk` 匹配，粘连的块会被漏掉**，于是
+    # "progress 缺块"这类告警可能出现误判。必须显式报出来。
+    #
+    # 只匹配**行首**的粘连：`### Chunk 000`（statusgame 的三级标题，粘在行尾）
+    # 是该书自己的层级写法，不算缺陷；真正要抓的是"标题标记不在行首"，
+    # 所以判据是「行内出现 `## Chunk` 且行首不是 `#`」。
+    glued = [(i + 1, l) for i, l in enumerate(lines)
+             if re.search(r"##\s*Chunk \d{3}", l) and not l.lstrip().startswith("#")]
+    if glued:
+        nums = sorted({m.group(1) for _, l in glued
+                       if (m := re.search(r"##\s*Chunk (\d{3})", l))})
+        warns.append(
+            f"memory.md 有 {len(glued)} 处标题粘连（`## Chunk NNN` 粘在上一段行尾，"
+            f"追加时漏了开头换行）：涉及 {len(nums)} 块 {', '.join(nums[:10])}"
+            + (" …" if len(nums) > 10 else "")
+            + "。内容未丢，但机器解析会漏掉这些块——包括本 lint 自己的段落统计")
+
     # 协议要求长期存在的段（允许各书用同义写法）
     required = {
         "用户指令": ("用户指令",),
