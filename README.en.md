@@ -181,6 +181,43 @@ Placeholders (`{{id_00006}}` and similar) are anchors Calibre left for **images,
 
 **Measured**: the new check found a previously unnoticed real problem in how-to-devalue chunk-088 — source L13 embeds a full duplicate of L1 (a Calibre merge defect) and the translation rendered it only once, so the placeholders went 6 → 3. That chunk already had 3 FAILs (line count, block count, ASCII quotes); the new check makes the picture complete.
 
+#### ⚠ The double-brace trap (fixed in v2.5.1, 2026-12-17)
+
+**DSH interpolates prompt variables in the persona prefix**: it scans every ASCII `{{`, requires the variable name to match `^[a-z][a-z0-9_]*$` **and** to be registered (currently only `model` and `provider`). Anything else **refuses to start**:
+
+```
+malformed prompt variable reference "{{...}}" in section "deployment:persona-prefix"
+```
+
+The persona Config has only `prefix` / `suffix` / `complete` / `includeRuntimeContext` — **there is no `interpolate: false`**, so interpolation cannot be switched off.
+
+**This means a protocol author cannot write a literal placeholder example inside the prefix.** Three failure modes are involved (only the first is reported; fixing it exposes the next, so all must be cleared at once):
+
+| Written as | Why it fails |
+|---|---|
+| `{{...}}` | `...` does not match the variable-name rule → malformed |
+| `{{id_00006}}` | Name is valid but **not registered** → unknown variable |
+| `{{id_NNNNN}}` | Contains uppercase → malformed |
+
+**Where a literal `{{id_00006}}` may appear**:
+
+| Location | Allowed |
+|---|---|
+| persona prefix (the `prefix` block of `cordis.patch.yml`) | ❌ **No** — the preset will not start |
+| Workspace `AGENTS.md` | ✅ Yes — it goes through `agent-instructions`, not systemPrompt, so no interpolation |
+| Translation files `translations/chunk-NNN.txt` | ✅ **Required** — verify-chunk matches the ASCII shape |
+| README | ✅ Yes — not a prompt input |
+
+**How the protocol handles it**: the prefix spells placeholders with full-width braces `｛｛...｝｝` **and states explicitly that the full-width form must never be copied into a translation** — otherwise the AI will write the wrong anchor. That sentence is now in the prefix.
+
+**Check after editing the prefix** (run it every time):
+
+    node -e "const s=require('fs').readFileSync('cordis.patch.yml','utf8');console.log([...new Set(s.match(/\{\{[^}]*\}\}/g)||[])])"
+
+Nothing should appear there except `{{cwd}}` (inside a comment) and `{{model}}` (a real variable).
+
+**A side effect worth remembering**: this trap established a new constraint on the protocol — **no ASCII double brace may appear in the prefix at all**, placeholders or otherwise. Watch for `{{` whenever writing documentation into it.
+
 ### apply-edits.py — precision batch-edit tool (the only approved edit path)
 
 All batch edits **must** go through this tool. Uniqueness assertion (exactly once or batch rollback), occurrence column (empty/all/k), batch-conflict precheck, quote-glyph trap protection, `--fix-quotes`, and retroactive dual-write (same TSV to both translations/ and .review.txt).
@@ -423,6 +460,17 @@ A tool, however good, **is not executed without a trigger**. v2.5 closes three g
 | Step 9's exception registration never mentioned the `src=` format | Added, with the explicit instruction not to write the counts from memory but to read the source line and count code points |
 
 Those 5 late fixes in oz had to be pinned into the ledger **by hand** afterwards (seq 84–87); with this in the 回改 procedure the trail is complete as it happens.
+
+## Maintaining this plugin
+
+Before changing the protocol or the scripts, read **[MAINTAINING.md](MAINTAINING.md)**. It records the constraints specific to this package and the traps already hit, including:
+
+- **No ASCII double brace may appear anywhere in the persona prefix** (DSH parses them as variables and refuses to start)
+- Prefix headings must be indented by exactly 16 spaces, and line endings must be uniformly LF
+- YAML validation must use DSH's own schema (plain js-yaml fails on `!!js` tags)
+- The discipline for protocol edits: back up → diff-review the deleted lines → validate → sync both READMEs → bump the version
+
+This file is deliberately **not named `AGENTS.md`**: DSH's `agent-instructions` collects `AGENTS.md` / `CLAUDE.md` from the working directory upwards, and this package sits under a different parent than the translation workspace — putting it in the workspace would pollute every session there (book translation, and anything else you do in that directory).
 
 ## License
 

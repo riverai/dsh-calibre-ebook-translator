@@ -1,6 +1,6 @@
 {
   "name": "dsh-preset-book-translator",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "书籍翻译模式 - 分块整书翻译 Agent preset for DeepSeek Harness",
   "dsh": {
     "bundle": {

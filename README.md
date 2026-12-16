@@ -248,6 +248,43 @@ verify-chunk.py、apply-edits.py、glossary-append.py、scan-consistency.py、ex
 
 **实测**：新增检查在 how-to-devalue chunk-088 抓出一个此前无人发现的真问题——源文 L13 内嵌了 L1 的整段重复（Calibre 合并畸形），译文只译一次，占位符 6→3。该块原本就有 3 个 FAIL（行数、非空块、ASCII 引号），新检查让问题更完整。
 
+#### ⚠ 双花括号陷阱（v2.5.1 修复，2026-12-17）
+
+**DSH 会对 persona prefix 做变量插值**，扫描每一个 ASCII `{{`，要求变量名匹配 `^[a-z][a-z0-9_]*$` **且**必须已注册（目前只有 `model` 和 `provider`）。不满足就**拒绝启动**：
+
+```
+malformed prompt variable reference "{{...}}" in section "deployment:persona-prefix"
+```
+
+persona 的 Config 只有 `prefix` / `suffix` / `complete` / `includeRuntimeContext`——**没有 `interpolate: false`**，无法关闭插值。
+
+**这意味着协议作者不能在 prefix 里写字面的占位符示例。** 涉及三种失败模式（只报第一个，修完会撞上下一个，必须一次全清）：
+
+| 写法 | 失败原因 |
+|---|---|
+| `{{...}}` | `...` 不匹配变量名规则 → malformed |
+| `{{id_00006}}` | 名字合法但**未注册** → unknown variable |
+| `{{id_NNNNN}}` | 含大写，不匹配 → malformed |
+
+**各位置能否写字面 `{{id_00006}}`**：
+
+| 位置 | 能否 |
+|---|---|
+| persona prefix（`cordis.patch.yml` 的 prefix 块） | ❌ **不能**，preset 无法启动 |
+| 工作区 `AGENTS.md` | ✅ 可以（走 `agent-instructions`，不经过 systemPrompt，不插值） |
+| 译文文件 `translations/chunk-NNN.txt` | ✅ **必须写**，verify-chunk 按 ASCII 形态匹配 |
+| README | ✅ 可以（不是 prompt 输入） |
+
+**协议里的处理**：prefix 里提到占位符时用全角花括号 `｛｛...｝｝`，**并明确写上"不要把全角形式抄进译文"**——否则 AI 会照着文档写错锚点。当前 prefix 已加了这句话。
+
+**排查方法**（改完 prefix 必跑）：
+
+    node -e "const s=require('fs').readFileSync('cordis.patch.yml','utf8');console.log([...new Set(s.match(/\{\{[^}]*\}\}/g)||[])])"
+
+输出里除了 `{{cwd}}`（注释里）和 `{{model}}`（合法变量）之外**不应有别的**。
+
+**顺带一提**：这个坑暴露了协议的一个新约束——**prefix 里不能出现任何 ASCII 双花括号**，不只是占位符。以后写文档提到 `{{` 要留意。
+
 ### apply-edits.py — 精准批量编辑工具（唯一批准的编辑途径）
 
 所有对译文的批量编辑**必须**通过此工具，禁止另写一次性脚本。它的设计每一项都对应一次真实事故：
@@ -501,6 +538,17 @@ v1.2 新增了七项**不依赖术语表**的检查（G-M），直接对比源�
 | step 9 登记例外没提 `src=` 格式 | 补上，并明写"不要凭记忆写计数，读源文该行数码位" |
 
 oz 那 5 处补落地当年是**人工**补记账本（seq 84–87）的；写进回改流程后，痕迹在发生时就是完整的。
+
+## 维护本插件
+
+要改协议或脚本，请先读 **[MAINTAINING.md](MAINTAINING.md)**——它记录了本包特有的约束与踩过的坑，包括：
+
+- **persona prefix 里不能出现任何 ASCII 双花括号**（DSH 会当变量解析，拒绝启动）
+- prefix 标题缩进必须正好 16 空格、行尾统一 LF
+- YAML 验证必须用 DSH 自己的 schema（裸 js-yaml 会在 `!!js` 标签上失败）
+- 改协议的纪律：备份 → diff 复核删除行 → 验证 → 同步 README → 升版本
+
+本文件刻意**不叫 `AGENTS.md`**：DSH 的 `agent-instructions` 会从工作目录逐级向上收集 `AGENTS.md` / `CLAUDE.md`，而本包目录与翻译工作区不同父目录——若放进工作区，会污染那里所有会话（书籍翻译、以及任何别的事）。
 
 ## 许可证
 
