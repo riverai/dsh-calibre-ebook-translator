@@ -103,7 +103,7 @@ Instructions in the conversation are written to the memory file and take priorit
 - The agent reads memory.md, glossary.md, progress.md before each chunk.
 - Draft → review → precision edit → copy to final → write back to MCP (file pipeline, zero hallucination).
 - On-screen output (term decisions, highlights, difficulties, adjudications, open issues) is copied verbatim to reports.md.
-- Review subagent reads the draft (never the final), gets file paths + style notes + checklist, returns numbered issues; adjudication is a seven-column table output before any edit.
+- Review subagent reads the draft (never the final), gets file paths + style notes + checklist, returns numbered issues; adjudication is a seven-column table output before any edit. **Rejection is a normal verdict, not a failure** — see "The reviewer is a peer, not an authority" below. The 理由 column must show the main agent's OWN judgement: what was checked, what was concluded, why the reviewer is right or wrong. "The reviewer is correct" is not a reason.
 - Retrospective changes (回改) are recorded in memory; ripple warning scans for affected chunks.
 
 ### Review serialization (hard rule, new in v1.8)
@@ -120,6 +120,29 @@ Instructions in the conversation are written to the memory file and take priorit
 
 The protocol also mandates foreground calls (`run_in_background: false`) — which is the physical safeguard: a foreground call blocks until it returns, so overlap is objectively impossible.
 
+### The reviewer is a peer, not an authority (new in v2.6)
+
+**You and the reviewer are equals.** It is a second opinion from a peer, not a grader marking your work: it has fresh eyes and no prior context, while you have the whole book's context, the style decisions, the user's standing instructions and the reason behind each earlier choice. Neither outranks the other.
+
+**No score is involved.** Rejecting a review item costs nothing here and accepting everything earns nothing. This is a translation job, not an evaluation — there is no hidden grader, no penalty for pushing back, and "the reviewer said so" is **never on its own a reason**. What is measured is the quality of the finished book, and a wrong acceptance damages that exactly as much as a missed error does.
+
+**The measured failure mode**: acceptance rates across models range from about **50% to 99.5%**. A 99.5% rate is not diligence, it is deference. When the reviewer is labelled "independent review" and returns a numbered list, strongly-aligned models treat it as a marked-up test paper and accept the whole thing to stay safe. Two things make it worse: **the reviewer usually runs on the same model with the same literal-leaning preferences**, so it "corrects" a fluent rendering into a more literal one and that feels like a catch (「重大的人生转折」 → 「重大的塑造性事件」); and **the protocol's own bookkeeping** (a reason required per rejection, `--edits K` in the ledger, a decisions.log line) makes rejecting look like the expensive path. Accepting everything is the cheapest route to a clean-looking report.
+
+**But note the mirror-image trap**: the same reasoning turns "I rejected most of them" into a flattering story about your own judgement, and a reflexive preference for your own fluent version is just as unexamined as reflexive deference. A literal-leaning reviewer is not wrong by default — sometimes the plainer wording IS the accurate one. The point of this section is that you weigh each item, not that you push back more often.
+
+**How to actually adjudicate**: decide on the evidence, not on the authority of the source.
+
+- Ask what the item does to the **reader**, not how confidently the reviewer phrased it.
+- **REJECT** when the change solves a problem that does not exist in the source, drops the author's voice, or breaks the register the user asked for. These are not edge cases — they are the majority of bad review items.
+- **ACCURACY AND NATURALNESS DO CONFLICT, AND ACCURACY OFTEN WINS.** A more literal rendering that reads less smoothly is a legitimate correction when it is closer to what the author actually said — **do not reject an item merely because the result is less fluent than your version**. What decides it is the **user's style decision for this book**: if memory.md's style notes (or a `用户指令`) ask for fidelity over polish, the plainer but more exact wording is right; if they ask for a natural reading, the fluent rendering is. Neither outranks the other in the abstract — **read what the user asked for, then apply it consistently**. This is the judgement call that most often separates careful adjudication from reflex, in either direction.
+- **REJECT** when the reviewer invented a fact, misread the source, or missed context you hold and it cannot see (earlier chapters, the glossary's rationale, a decision made for a reason).
+- **REJECT** when a change would violate a standing user instruction in memory.md `## 用户指令` — **the user's choice outranks any reviewer's taste**.
+- **ACCEPT** when the reviewer found a real error: a mistranslation, an omission, a wrong term, a broken line, a missed dash. Real errors are why this step exists.
+- **PARTLY ACCEPT** when the problem is real but the proposed fix is not: fix it your way and say so in 理由.
+- An item you cannot settle goes to `待裁定` — a legitimate verdict, not a failure to decide.
+
+**A high rejection rate is normal and healthy.** A chunk where half the items are rejected is not worse than one where everything was accepted — it may well be the one where you actually thought. What is NOT acceptable is rejecting without a reason or accepting without one: every item needs its 理由 either way, because that is the only thing the user can read to judge whether you were thinking or deferring. If your 理由 column reads "审校更准确" / "原文如此" on every rejected item, you are pattern-matching, not judging — the reason has to name the specific thing the reviewer got wrong or missed.
+
 ## Done 🎉
 
 When all chunks are translated, all `## 待裁定` resolved, and all retrospective changes landed, return to Calibre's Ebook Translator plugin and click **Export Book**. Choose format (EPUB/PDF/AZW3), bilingual or single-language, display styles. Enjoy your book.
@@ -134,7 +157,19 @@ This plugin is not just a prompt — it ships with a Python tool chain forged by
 
 ### verify-chunk.py — structural/punctuation/format verification (run 3x per chunk)
 
-Mandatory safety net for every chunk, run at three checkpoints: after drafting (`-t draft`), after review edits (`-t review`), and after copying to final (default). **FAIL/WARN tiering**: structural alignment (line count, block count, blank pattern), en-dash check (source has dash but translation doesn't = FAIL; extra dash = WARN), **syllable-hyphen misuse (new in v2.4, FAIL, see below)**, **exception-claim verification (new in v2.4, FAIL, see below)**, converter placeholder integrity (new in v1.7, see below), format hygiene (no ASCII quotes, no markdown, no BOM, no tabs), quote nesting/direction checks, draft→final identity, assertions. WARN must be individually adjudicated — never ignored. Exceptions live in `.verify-exceptions` (format `NNN:L reason src=U+2014:n,U+2013:n,U+002D:n`) and only for approved translation conventions — never to mask a real error.
+Mandatory safety net for every chunk, run at three checkpoints: after drafting (`-t draft`), after review edits (`-t review`), and after copying to final (default). **FAIL/WARN tiering**: structural alignment (line count, block count, blank pattern), en-dash check (source has dash but translation doesn't = FAIL; extra dash = WARN; **two adjacent `––` in the source count as ONE dash** — v2.5.2 rule, see below), **syllable-hyphen misuse (new in v2.4, FAIL, see below)**, **exception-claim verification (new in v2.4, FAIL, see below)**, converter placeholder integrity (new in v1.7, see below), format hygiene (no ASCII quotes, no markdown, no BOM, no tabs), quote nesting/direction checks, draft→final identity, assertions. WARN must be individually adjudicated — never ignored. Exceptions live in `.verify-exceptions` (format `NNN:L reason src=U+2014:n,U+2013:n,U+002D:n`) and only for approved translation conventions — never to mask a real error.
+
+#### Two adjacent `––` count as ONE dash (v2.5.2 rule)
+
+**The rule**: two **adjacent** en dashes in the source (`––`) count as **1** dash, matched by **1** `——` in the translation.
+
+**Why**: English has no syntax where two consecutive dashes mean two pauses. `––` is simply how this EPUB spells one full-width em dash (`itself––getting`, `and––more importantly––your`), and one Chinese `——` already occupies two character cells — semantically it is one dash.
+
+**Do not register an exception for it** — under this rule it needs none. A digit-dash-digit range (`114–15`, `92–3`) is a page or number range, not punctuation, and is excluded on both sides; the range pattern also tolerates a doubled dash (`114––115`), so it still cancels to zero instead of reporting a phantom miss.
+
+**Measured before adopting** (so existing books are provably unaffected): six books contain **3976 single en dashes and ZERO adjacent pairs**, so the new rule is per-line identical to the old one for every one of them (0 lines differ). Only write-your-novel (5 pairs across 3 chunks) changes behaviour — from "FAIL unless you register an exception" to "PASS with no exception". Regression: summary lines and per-block counts for all seven books came out **identical**, with zero new FAIL/WARN.
+
+**The same change fixed a bug that had been hidden**: the whole-block total used to count the entire source string once and then subtract every exception line whole, which **double-deducted digit ranges on an exception line** — a line holding `92–3, 94–100, 201–2` was deducted once as a range and once as a whole line. Measured: storyscience `061:99` came out at **-12** and `062:61` at **-18**, both clamped to 0 by the surrounding `max(0, ...)`, and since those chunks happened to have 0 `——` in the translation, **the wrong answer equalled the right one** and the bug stayed invisible. The total is now a per-line sum over non-exception lines, using the same helper as the per-line position check, so the two cannot drift apart again.
 
 #### Syllable-hyphen misuse (new in v2.4)
 
@@ -326,7 +361,7 @@ v1.2 adds seven **glossary-independent** checks (G-M) that compare source and tr
 - **L. Cross-reference consistency** — "see Chapter 12" must yield 第12章 OR 第十二章 — BOTH accepted. Page references and Kindle locations only require the number to survive.
 - **M. Per-line volume anomaly** — the WEAKEST check: measured p5≈0.26, median 0.31-0.41, p95≈0.58-1.04 across five books. Only ABSOLUTE extreme thresholds: compression <0.08, expansion >2.5. The script prints the book's own distribution for human judgment.
 
-**P. Placeholder backfill (new in v1.5)** — lists every `〔待定〕` placeholder still un-backfilled. It deliberately does NOT affect the exit code: during translation it is supposed to be non-zero, and gating it would push the AI to hard-translate at contents time just to clear the number, re-installing the original defect. Checks G and H **skip any group containing a placeholder** ("placeholder vs final translation" is the expected state; both feed the exit code, so counting it would stall the pipeline). See "The contents-time placeholder mechanism" below.
+**P. Placeholder backfill (new in v1.5)** — lists every `〔待定〕` placeholder still un-backfilled. It deliberately does NOT affect the exit code: during translation it is supposed to be non-zero, and gating it would push the AI to hard-translate at contents time just to clear the number, re-installing the original defect. Checks A, G and H **skip any line or group containing a placeholder** ("placeholder vs final translation" is the expected state; all three feed the exit code, so counting it would stall the pipeline). **A was only added to this skip in v2.5.2** — the placeholder mechanism came later, G and H were taught to skip, and A was forgotten. Every book with a contents page therefore produced a batch of false Tier 1 findings (write-your-novel chunk-000: 4 of them) that could only be silenced by registering `.scan-exceptions`, which themselves then demand code-point claims. A now skips the same lines **and prints how many it skipped**, so the drop in hit count is visible rather than looking like a weaker check. See "The contents-time placeholder mechanism" below.
 
 **N. Index coverage (wired into the flow in v1.6)** — the book's OWN INDEX is a **free, already-existing, author-curated** term list: for a 300k-word book, the 477 headwords the author chose to list are precisely "the nouns that matter", each with page references. N extracts the headwords, normalizes them, and diffs them against the glossary. **Its SOURCE is far more reliable than `--discover`'s frequency guessing**, but the output is a **supplement candidate pool, not a to-do list**.
 
@@ -372,7 +407,7 @@ This requirement was lost in an earlier whole-section replacement, leaving only 
 2. **Pay it back at the body occurrence** — by then you have full context, a settled style and a mature glossary. Decide, backfill the contents line with apply-edits.py (this is a 回改, so run the full procedure including the MCP write-back), then delete the 待裁定 entry.
 3. **Clear it before export** — `scan-consistency.py --pending` MUST be 0, otherwise refuse to export. A non-zero count means the reader would see `〔待定〕` in the finished book's contents — worse than two inconsistent translations.
 
-**Safety net**: even if the AI misjudges "this looks like a contents entry", G and H will still catch the line after backfill if it disagrees elsewhere. The scanner is that layer of insurance.
+**Safety net**: even if the AI misjudges "this looks like a contents entry", A, G and H will still catch the line after backfill if it disagrees elsewhere. The scanner is that layer of insurance.
 
 ### export-full.py — full-book export
 
