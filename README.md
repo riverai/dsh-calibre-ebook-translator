@@ -136,6 +136,42 @@ AI 在长任务中可能偷偷偏离标准流程。建议**每 30 块左右**回
 - 同时，在用户对话主界面不会输出完整译文，但是会输出新的术语决策、翻译要点、翻译难点、审校逐条裁定、遗留问题等其他信息。
 - **所有上屏信息都会完整复制到 reports.md 文件中**——即使对话被压缩折叠，上屏的历史记录也不会丢失，随时可在文件中查阅。
 
+#### Shell 与工具纪律（v2.7 新增）
+
+**这是 Windows + PowerShell，不是 Linux + bash。** 协议里原先有一节专门教 AI 用 `Get-Content` / `Select-String` / `Compare-Object` / `| Select-Object` 做结构核对——那节已整节删除，因为它在教一套在本环境里更慢更错的做法。
+
+**实测事故**：某次只做了一点简单的文本计数，却**连续四次**把 PowerShell 当成 bash——第一次套用 `python -X utf8 - <<'EOF'`（PowerShell 不认，直接 ParserError），之后三次在双引号里硬塞 `python -c "...\"..."`（被引号转义吃掉，全部 SyntaxError）。每次报错它就退一步，在根目录写一个 `_tmp_*.py` 再用 pwsh 跑——三个 chunk 留下**十个**临时文件。它还写 `_tmp_make_*.py` 去**生成** `.tsv`，而 write 工具本来就能直接写。
+
+**根因是训练不是粗心**：多数 agent RL 跑在 Ubuntu + bash 上，`cat <<'EOF'`、`head`/`tail`、`python3 -c` 是肌肉记忆。放到这个栈上，每一条直觉都是错的。
+
+**规矩**：
+
+- **文本工作一律 Python**——全部项目工具本来就是 Python，给到 `encoding="utf-8"`、`newline=""`、无 BOM、真实退出码。PowerShell 文本 cmdlet 给不到：它们产生过乱码（`itselfCCgetting`），还会用 `| Select-Object -First` 截断输出顺便吞掉退出码。结构核对归 verify-chunk.py，不必自己写脚本数行数、数空行、数破折号。
+- **内联 Python 只有一种正确写法**——单引号 here-string 管道。不转义、不落盘：
+  ```
+  @'
+  # 单引号、双引号、中文、全角引号、反斜杠全部原样透传
+  from pathlib import Path
+  t = Path(r"books/<slug>/chunks/chunk-NNN.txt").read_text(encoding="utf-8")
+  print(len(t.splitlines()))
+  '@ | python -X utf8 -
+  ```
+- **禁止**：bash heredoc（`<<'EOF'`）、带引号反斜杠的 `python -c "..."`、把 `_tmp_*.py` 当作通往答案的中转站。三种都试过，都失败了。
+- **不绕过专用工具**：读用 read、搜用 grep、找文件用 glob、`.tsv` 直接用 write 写。临时脚本允许存在（见编辑纪律），但**不许成为答案的必经步骤**，也**不许活过需要它的那一块**。
+- **Python 不能替代 pwsh 本身**："用 Python"指的是命令里的逻辑用 Python 写，触发仍然走 pwsh——这是本框架唯一能执行命令的方式。单文件复制、建目录这类一步动作用不用 Python 无所谓；但只要涉及带引号的字符串匹配、编码、多行逻辑或输出裁剪，就不许用 PowerShell 语法拼。
+
+#### 读文件：一次读全
+
+**低于约 300 行的文件必须一次 read 读全**（绝大部分 chunk-NNN.txt、memory.md、glossary.md、progress.md 都属此类），不许 offset/limit 切片。切片读取的习惯来自大型代码仓库的评测——那里一次读全会撑爆上下文。这里纯属浪费：**一个 95 行的译文文件曾被切成三段读（1–30、31–75、76–95），每读一刀配一轮深思考，切碎之后模型自己记不全，又用 Python 重新打印了一遍。**
+
+**同一块内不重复读同一个文件。** 读一次、就用手上的内容干活；只有文件真的变了，或压测折叠 / toolResult 截断确实把它从活跃上下文里弄丢了，才重读（这才是记忆契约第 1 条的合法例外——它讲的是正确性，不是省钱）。
+
+**不要用自己的脚本验证自己的输出。** 刚用 write 写的 `.tsv`，列数你知道，不必再跑脚本数；刚用 read 读过源文，源文就在手上，不必再写脚本扫引号和破折号——verify-chunk.py 已经查这些，`––` 口径也修好了。
+
+#### 绝不为了改一行而整文件覆写
+
+`.verify-exceptions`、`.scan-exceptions` 和所有 append-only 文件**只能用 edit 改那一行，或追加**——**绝不能 write 整文件覆写**。某次处理一个 em dash 例外时，它直接 write 覆写了 `.verify-exceptions`，把之前所有条目**静默抹光**。那次纯属运气好：000–004 恰好没有自己的例外。再来一次，全书 `--all` 必炸且无迹可查。**改一行不构成整文件写入的许可。**
+
 ### 审校
 
 - 审校 subagent 因为是白纸，会在调用时直接使用 read 工具读取原文 chunk、中间译文、术语表、前面两期左右的译文成品 chunk。

@@ -106,6 +106,42 @@ Instructions in the conversation are written to the memory file and take priorit
 - Review subagent reads the draft (never the final), gets file paths + style notes + checklist, returns numbered issues; adjudication is a seven-column table output before any edit. **Rejection is a normal verdict, not a failure** — see "The reviewer is a peer, not an authority" below. The 理由 column must show the main agent's OWN judgement: what was checked, what was concluded, why the reviewer is right or wrong. "The reviewer is correct" is not a reason.
 - Retrospective changes (回改) are recorded in memory; ripple warning scans for affected chunks.
 
+#### Shell and tool discipline (new in v2.7)
+
+**This is Windows + PowerShell, NOT Linux + bash.** The protocol used to carry a section teaching the AI to do structural checks with `Get-Content` / `Select-String` / `Compare-Object` / `| Select-Object`. That section is gone: it was teaching a slower and more error-prone way to work in this environment.
+
+**Measured incident**: one run did a trivial text count and mistook PowerShell for bash **four times in a row** — first bash heredoc syntax (`python -X utf8 - <<'EOF'`), which PowerShell rejects outright with a ParserError, then three attempts at `python -c "...\"..."` where the quote escaping ate the backslashes and every one died with SyntaxError. After each failure it stepped back and wrote a `_tmp_*.py` to the workspace root — three chunks left **ten** temporary files behind. It also wrote `_tmp_make_*.py` to *emit* a `.tsv`, when the write tool could have written the `.tsv` directly.
+
+**The root cause is training, not carelessness**: most agent RL runs on Ubuntu + bash, so `cat <<'EOF'`, `head`/`tail` and `python3 -c` are muscle memory. On this stack every one of those instincts is wrong.
+
+**The rules**:
+
+- **Use Python for any text work** — every project tool is already Python, giving you `encoding="utf-8"`, `newline=""`, no BOM surprises and a real exit code. PowerShell text cmdlets give none of that: they have produced mojibake (`itselfCCgetting`) and have swallowed a script's exit code by truncating its output with `| Select-Object -First`. Structure checks belong to verify-chunk.py; you do not need your own script to count lines, blank-line runs, dashes or quote shapes.
+- **One correct way to run inline Python** — single-quoted here-string piped into python. Nothing escaped, nothing written to disk:
+  ```
+  @'
+  # single quotes, double quotes, CJK, full-width quotes, backslashes — all passed through verbatim
+  from pathlib import Path
+  t = Path(r"books/<slug>/chunks/chunk-NNN.txt").read_text(encoding="utf-8")
+  print(len(t.splitlines()))
+  '@ | python -X utf8 -
+  ```
+- **Never use**: bash heredoc (`<<'EOF'`), `python -c "..."` with embedded quotes or backslashes, or a `_tmp_*.py` file as a step on the way to the answer. All three were tried; all three failed.
+- **Do not route around the dedicated tools**: read to read, grep to search, glob to find files, and the write tool to write a `.tsv` directly. A throwaway script is allowed to exist (see Editing discipline), but it must not become a step on the way to the answer, and it must not survive the chunk that needed it.
+- **Python cannot replace pwsh itself**: "use Python" means the logic *inside* the command is Python — the command still runs through the pwsh tool, because that is the only way this harness executes anything. A one-line action (Copy-Item, New-Item -ItemType Directory) needs no Python; anything involving quoted string matching, encoding, multi-line logic or output trimming must not be assembled in PowerShell syntax.
+
+#### Reading files: read them WHOLE
+
+**A file under ~300 lines must be read in ONE read call** (most chunk-NNN.txt, memory.md, glossary.md, progress.md), with no offset/limit slicing. The slice-reading habit comes from large-codebase evaluation, where one huge read would flood the context. Here it is pure waste: **a 95-line translation file was once read in three slices (1–30, 31–75, 76–95), each with a round of deliberation after it, and once fragmented the model could no longer hold it together and re-printed the content with Python anyway.**
+
+**Do not re-read the same file in the same chunk.** Read it once and work from what you have; read again only if the file actually changed, or if a compaction fold or tool-result truncation genuinely dropped it from your active context (that is the one legitimate exception, and it is about correctness, not economy).
+
+**Do not verify your own output with a script.** If you just wrote a `.tsv` with the write tool, you know its column count — do not then run a script to check it. If you just read the source with the read tool, you have the source — do not then write a script to scan it for quotes and dashes; verify-chunk.py already checks those, and its `––` rule was fixed so it no longer needs a manual pre-scan.
+
+#### Never overwrite a whole state file to change one line
+
+`.verify-exceptions`, `.scan-exceptions` and the append-only files are edited with the edit tool on the exact line, or appended to — **NEVER rewritten wholesale with the write tool**. One run handled a single em-dash exception by writing the whole `.verify-exceptions` file, **silently erasing every earlier entry**. It got away with it only because chunks 000–004 happened to hold no exception of their own; one more time and the whole book would have failed `verify --all` with no trace of why. **One line changing does not license a full-file write.**
+
 ### Review serialization (hard rule, new in v1.8)
 
 **At most ONE review subagent may exist at any moment.** This is a hard cap, not a preference — it comes from a real incident: during the oz translation the main agent dispatched **30 review subagents for a single chunk** and got dozens of results back, unusable, and an enormous waste of tokens and time.
