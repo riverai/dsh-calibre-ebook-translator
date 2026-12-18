@@ -662,7 +662,7 @@ def scan(book_dir: Path, terms: list, chunk_nums: list, stage: str,
     tier2_agg = {}          # 原文 → 全书汇总（Tier 2 必须跨块聚合，不能按块刷屏）
     forbidden_hits, watch_hits = [], []
     parity_bad, missing = [], []
-    stats = {"positions": 0, "terms_present": 0}
+    stats = {"positions": 0, "terms_present": 0, "pending_skipped": 0}
 
     for t in terms:
         if t.original.lower() in promote:
@@ -730,8 +730,20 @@ def scan(book_dir: Path, terms: list, chunk_nums: list, stage: str,
                 for item in occ:
                     L = item[0]
                     waived = len(item) > 3 and item[3]
-                    stats["positions"] += 1
                     line_txt = dst_lines[L - 1] if L - 1 < len(dst_lines) else ""
+                    # 【2026-12-17】占位符行整体跳过——与 G/H 同一口径。
+                    # 目录期的占位符行按协议必须保留英文原文（"编号 〔待定〕（原文）"），
+                    # 术语表里的词在这一行"没被译出"是预期状态，不是漂移。
+                    # 此前 A 没跳，于是每本书的目录块都会被报出一批假 Tier 1，
+                    # 逼着 AI 去登记 .scan-exceptions（write-your-novel chunk-000
+                    # 实测 4 条）——而例外登记本身又需要写码位声明、每次都要核验。
+                    # 漏跳的原因很朴素：占位符机制是后加的，G/H 补了跳过，A 忘了。
+                    # 计数不进 stats["positions"]：跳过的位置没有"问责"这回事，
+                    # 报"逐一问责 N 处"时把跳过的算进去会让人以为检查变弱了。
+                    if has_pending(line_txt):
+                        stats["pending_skipped"] += 1
+                        continue
+                    stats["positions"] += 1
                     if waived or satisfied(line_txt, t) or exc.covers(n, L, t.original):
                         met += 1
                         continue
@@ -2167,6 +2179,10 @@ def main() -> int:
     print("")
     print("【A 术语对位】源文命中 %d 处（涉及 %d 条术语），逐一问责 %d 处"
           % (s["positions"], s["terms_present"], s["positions"]))
+    if s.get("pending_skipped"):
+        # 让跳过这件事可见：否则读者看到"命中数变少"会以为检查变弱了。
+        print("  · 占位符行跳过 %d 处（目录期保留英文原文属预期，非漂移；"
+              "与 G/H 同一口径）" % s["pending_skipped"])
     print("  一层 Tier 1｜位置漂移（须裁定）: %d 处" % len(r["tier1"]))
     print("  二层 Tier 2｜术语表口径与正文不符（供对表）: %d 条术语"
           % len(r["tier2"]))

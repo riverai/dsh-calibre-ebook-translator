@@ -300,11 +300,33 @@ def verify_chunk(root: Path, slug: str, chunk: int,
 
     # 数字–数字 型 en dash 为页码/范围连接号（如索引 "114–15"），非标点破折号，
     # 不计入 en dash 检查（通用规则，与 026/042 例外同理）。
-    NUM_DASH = re.compile(r"\d\s*–\s*\d")
-    s_dash = s_txt.count("\u2013") - len(NUM_DASH.findall(s_txt))
-    s_dash = max(0, s_dash) - sum(
-        s_lines[i - 1].count("\u2013") for i in exc_lines if i <= len(s_lines))
-    s_dash = max(0, s_dash)
+    #
+    # 【2026-12-17 口径修正】源文紧邻的连续 –– 算【1 个】破折号，对应译文 1 组 ——。
+    #   英文没有"连打两个破折号表示两处停顿"的语法；–– 只是用两个 en dash 拼出一个
+    #   全角 em dash（write-your-novel 的 itself––getting / and––more importantly––your）。
+    #   中文一个 —— 本身就占两字宽，语义上就是 1 个破折号。
+    #   实测：六本旧书共 3976 处单独 –，**没有一处**紧邻成对，故新口径对它们逐行
+    #   完全等价（old_count == new_count，0 行不同）；只有新书 3 行含 ––（10 → 5）。
+    #
+    # 【为什么全块总数要改成"非例外行逐行求和"】
+    #   旧代码在整串 s_txt 上 count 一次、再减去例外行整行 count。若某条例外行恰好
+    #   含页码范围符（92–3, 94–100），范围符会被扣两次：全块先扣一次 NUM_DASH，
+    #   例外行又按 raw count 整行扣一次。实测 storyscience 061:99 / 062:61 正是这种行
+    #   ——旧口径算出 -12 / -18，被外层 max(0, ...) 钳成 0，所以这个 bug 一直没暴露。
+    #   改成逐行求和后，全块总数与逐行位置检查用的是同一个函数，永远对齐。
+    EN_DASH_RUN = re.compile(r"\u2013+")
+    NUM_DASH = re.compile(r"\d\s*\u2013+\s*\d")
+
+    def count_en_dash(s: str) -> int:
+        """一行里的破折号个数：紧邻连续 –– 算 1 个，数字范围符（114–15）不算。
+
+        NUM_DASH 也用 \\u2013+ 而非单个 –：万一出现 114––115 这种带双 en dash 的
+        页码范围，两边才都会扣成 0；若只匹配单个 –，会算出 2-0=2 而误报漏译。
+        """
+        return max(0, len(EN_DASH_RUN.findall(s)) - len(NUM_DASH.findall(s)))
+
+    s_dash = sum(count_en_dash(a) for i, a in enumerate(s_lines, 1)
+                 if i not in exc_lines)
     f_dash = f_txt.count("\u2014\u2014") - sum(
         f_lines[i - 1].count("\u2014\u2014") for i in exc_lines if i <= len(f_lines))
     exc_note = f"（扣除例外 {len(exc_lines)} 行）" if exc_lines else ""
@@ -362,11 +384,10 @@ def verify_chunk(root: Path, slug: str, chunk: int,
     if len(s_lines) == len(f_lines):
         pos_fail = []
         pos_warn = []
-        NUMDASH = re.compile(r"\d\s*–\s*\d")  # 数字–数字 页码连接号，非标点
         for i, (a, b) in enumerate(zip(s_lines, f_lines), 1):
             if i in exc_lines:
                 continue
-            ca = a.count("\u2013") - len(NUMDASH.findall(a))
+            ca = count_en_dash(a)          # 与全块总数同一函数，口径永远对齐
             cb = b.count("\u2014\u2014")
             if ca > cb:
                 pos_fail.append(f"L{i}(src={ca}/fin={cb})")
