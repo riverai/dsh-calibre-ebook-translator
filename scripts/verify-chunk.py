@@ -233,10 +233,10 @@ def read_bytes(p: Path) -> bytes:
 def verify_chunk(root: Path, slug: str, chunk: int,
                  must: str = "", must_not: str = "",
                  show_diff: bool = False,
-                 target: str = "final") -> tuple[int, int, int]:
+                 target: str = "final") -> tuple[int, int, int, int]:
     """
-    校验单块，返回 (总项数, FAIL 数, 改动行数)。
-    若文件缺失，返回 (-1, 1, -1)。
+    校验单块，返回 (总项数, FAIL 数, WARN 数, 改动行数)。
+    若文件缺失，返回 (-1, 1, 0, -1)。
 
     target:
       "final"  — 校验 translations/chunk-NNN.txt（成品，默认）
@@ -260,7 +260,7 @@ def verify_chunk(root: Path, slug: str, chunk: int,
     if not src.is_file() or not tgt.is_file():
         missing = [p for p in (src, tgt) if not p.is_file()]
         print(f"  FATAL chunk-{nn}: 缺少文件 {missing}")
-        return -1, 1, -1
+        return -1, 1, 0, -1
 
     results = []
     warns = []   # WARN 明细（不计 FAIL、不改退出码，但计入尾行汇总）
@@ -592,6 +592,12 @@ def main() -> int:
     ap.add_argument("-t", "--target", default="final",
                     choices=["final", "review", "draft"],
                     help="校验哪个文件：final=成品(默认), review=审校稿, draft=草稿")
+    ap.add_argument("--strict-warn", action="store_true",
+                    help="存在 WARN 时也返回非零退出码。默认不改变退出码——"
+                         "WARN 需要人工裁定，CI/原子命令不该替人做决定。"
+                         "hash-ledger.py 的 commit-review / amend 默认以本开关调用它，"
+                         "这样『擅加 ——』『引号方向异常』这类毛病在提交前就被拦住，"
+                         "而不必去解析中文输出猜有没有 WARN。")
     args = ap.parse_args()
 
     root = Path(args.root) if args.root else Path(__file__).resolve().parent
@@ -621,7 +627,12 @@ def main() -> int:
               f"FAIL {total_fail}"
               + (f"，WARN {total_warn}（须逐条人工裁定，见各块明细）" if total_warn else "")
               + " =====")
-        return 1 if total_fail else 0
+        if total_fail:
+            return 1
+        if args.strict_warn and total_warn:
+            print("  --strict-warn：存在未裁定的 WARN，按失败处理。")
+            return 1
+        return 0
     else:
         n, f, w, changed = verify_chunk(root, args.slug, args.chunk,
                                         must=args.must, must_not=args.must_not,
@@ -630,7 +641,12 @@ def main() -> int:
         if n < 0:
             return 1
         print(f"\n草稿→成品改动行数: {changed if changed >= 0 else 'N/A'}")
-        return 1 if f else 0
+        if f:
+            return 1
+        if args.strict_warn and w:
+            print(f"  --strict-warn：存在 {w} 条未裁定的 WARN，按失败处理。")
+            return 1
+        return 0
 
 
 if __name__ == "__main__":

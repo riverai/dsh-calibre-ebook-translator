@@ -309,7 +309,13 @@ def check_ledger(d: Path, final_chunks):
     base_only = []
     for c in sorted(by):
         c_rows = [r for r in rows if len(r) > 1 and r[1] == c]
-        notes = [r[8] if len(r) > 8 else (r[9] if len(r) > 9 else "") for r in c_rows]
+        # note 列的位置随账本格式变化：11 列旧格式（oz）note 在 r[8]，
+        # 12 列新格式（含 findings_sha256）note 在 r[9]。
+        # 早先写成 `r[8] if len(r) > 8 else r[9]` —— len(r) > 8 在两种格式下恒成立，
+        # 于是永远走 r[8]：11 列碰巧正确，12 列取到的是 findings_sha256 而不是 note，
+        # baseline 检测在新账本上静默失效。必须按列数判断，两种格式都对。
+        notes = [r[9] if len(r) >= 12 else (r[8] if len(r) > 8 else "")
+                 for r in c_rows]
         if c_rows and all("baseline" in n for n in notes):
             base_only.append(c)
     if base_only:

@@ -299,6 +299,214 @@ def diff_lines(p1: Path, p2: Path) -> int:
     return sum(1 for x, y in zip(a, b) if x != y)
 
 
+# ── 增量链回放（2026-12-28 新增）─────────────────────────
+#
+# 为什么需要回放：旧的 I6 是"静态查子串在不在"——拿着某份归档清单，逐条问它的
+# new_string 是否还留在成品里。这跟任何后续修改天然打架：只要 scan-consistency
+# 抓到同一行要补改，或者回改动到那一行，原来的 new_string 就变了，I6 立刻假报错。
+# 实测 chunk-005 就是这么被逼到绕过 apply-edits 硬改文件、还亲手改归档凑账本的
+# （那次碰巧没炸，因为补正后的 __002 恰好是 __001 的全量替换版，哈希绑在它上面）。
+#
+# 回放的口径：从 I2 验过的 draft 出发，按顺序把清单在内存里重放一遍，算出的
+# SHA-256 必须严格等于成品的 SHA-256。
+#   · 同一行改十遍也零误报（L23 先 A→B 再 B→C，draft 顺着跑下来正好是 C）
+#   · 任何绕过 apply-edits 的私改，哈希必对不上，直接 FAIL
+#   · 回改只是往链尾挂一份增量清单，I4/I6 永不消失（chunk-000 现在只剩 I1，
+#     因为 6 次回改重钉时都没带 --edits/--findings-file）
+#
+# 回放必须复用 apply-edits.py 的 load_edits + apply_one（已封装为 replay_tsv），
+# 绝不能自己重写替换逻辑——否则"回放算出的字节"与"落盘写回的字节"会因换行、
+# BOM、偏移算法差异而对不上，在毫无篡改的情况下报假 FAIL。
+
+_AE = None
+
+
+def _apply_edits():
+    """按需加载工作区根目录的 apply-edits.py（回放与落盘字节同源的唯一保证）。"""
+    global _AE
+    if _AE is None:
+        import importlib.util
+        p = Path(__file__).resolve().parent / "apply-edits.py"
+        spec = importlib.util.spec_from_file_location("apply_edits_mod", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _AE = mod
+    return _AE
+
+
+def review_archives(book_dir: Path, chunk: str) -> list:
+    """该块 edits-archive/ 下按文件名排序的 review 清单。
+
+    口径必须宽：oz 的历史归档带描述性后缀（chunk-027__002__review-fix-l65.tsv、
+    chunk-035__002__review-partA.tsv），窄 glob（__*__review.tsv）会漏掉它们——
+    实测 oz 4 个块因此误判 FAIL，改宽后 3 个块重放成功。__final / __draft
+    仍然排除（它们不在回放链里）。
+    """
+    adir = book_dir / "edits-archive"
+    if not adir.is_dir():
+        return []
+    out = []
+    for p in sorted(adir.glob(f"chunk-{chunk}__*.tsv")):
+        tail = p.stem.split("__")[-1]
+        if tail.startswith("review"):
+            out.append(p)
+    return out
+
+
+def replay_chain(draft_text: str, lists: list) -> tuple:
+    """把 lists 依次重放到 draft_text 上，返回 (文本, 失败原因)。"""
+    ae = _apply_edits()
+    t = draft_text
+    for p in lists:
+        t2, err = ae.replay_tsv(t, p)
+        if t2 is None:
+            return None, f"{p.name} {err}"
+        t = t2
+    return t, ""
+
+
+def check_replay(root: Path, slug: str, chunk: str, rows: list) -> tuple:
+    """I6 回放校验。返回 (fails, warns, infos)。
+
+    分三种块，三种口径：
+
+    1. 新流程块（账本里有 note 带 [commit] 或 [amend] 的 review 行）：
+       严格按账本绑定的 findings_sha256 顺序重放，并核对归档目录里没有
+       未入账的冗余 review 清单——既防有人塞私自归档，也防直接改归档文件。
+    2. 历史块（有归档清单，但账本没串成链）：
+       自适应 A/B —— A = 全部 review 归档顺序重放；B = 仅最后一条重放。
+       实测新书 16 块里 12 块走 A（增量链）、4 块走 B（__002 是 __001 的全量
+       替换版）。两个都失败才是真 FAIL：这既容忍了历史上的非增量归档，
+       又不削弱防护——任何绕过工具的私改，两个口径的哈希都对不上。
+    3. 无归档块（既无 findings_sha256、目录里也没有 review 清单，如 oz 早期）：
+       跳过。不是"回放失败"，而是"没有可回放的东西"。
+    """
+    fails, warns, infos = [], [], []
+    d = book_dir(root, slug)
+    f_dr = stage_file(root, slug, chunk, "draft")
+    f_fin = stage_file(root, slug, chunk, "final")
+    if not (f_dr.is_file() and f_fin.is_file()):
+        return fails, warns, infos
+
+    rev_rows = [r for r in rows if r.get("chunk") == chunk and r.get("stage") == "review"]
+    bound = [r for r in rev_rows if (r.get("findings_sha256") or "")]
+    new_flow = any(("commit" in (r.get("note") or "").lower()
+                    or "amend" in (r.get("note") or "").lower()) for r in rev_rows)
+    arch = review_archives(d, chunk)
+
+    if not bound and not arch:
+        return fails, warns, infos           # 情况 3：无可回放，保持跳过
+
+    try:
+        draft_text = f_dr.read_text(encoding="utf-8")
+        fin_sha = sha256_file(f_fin)
+    except Exception as e:
+        warns.append(f"chunk-{chunk} I6 回放读取失败：{e}")
+        return fails, warns, infos
+
+    def _try(lists):
+        t, err = replay_chain(draft_text, lists)
+        if t is None:
+            return False, err
+        return sha256_bytes(t.encode("utf-8")) == fin_sha, ""
+
+    if new_flow:
+        # 情况 1：严格按账本绑定的哈希取清单
+        adir = d / "edits-archive"
+        chain, missing = [], []
+        for r in bound:
+            hit = None
+            for cand in (sorted(adir.glob(f"chunk-{chunk}__*__review.tsv")) if adir.is_dir() else []):
+                if sha256_file(cand) == r["findings_sha256"]:
+                    hit = cand
+                    break
+            if hit is None:
+                missing.append(r["findings_sha256"][:12])
+            else:
+                chain.append(hit)
+        if missing:
+            fails.append(
+                f"I6 失败：chunk-{chunk} 账本绑定了清单 {'、'.join(missing)}…，"
+                f"但在 edits-archive/ 找不到哈希相符的文件（清单被改或已删除）")
+            return fails, warns, infos
+        extra = [p for p in arch if p not in chain]
+        if extra:
+            fails.append(
+                f"I6 失败：chunk-{chunk} edits-archive/ 有未入账的 review 清单 "
+                f"{'、'.join(p.name for p in extra)}——新流程要求每份清单都记进账本")
+            return fails, warns, infos
+        ok, err = _try(chain)
+        if ok:
+            infos.append(
+                f"chunk-{chunk} I6 通过：按账本绑定的 {len(chain)} 份清单重放，"
+                f"结果与成品哈希一致")
+        else:
+            fails.append(
+                f"I6 失败：chunk-{chunk} 从草稿重放账本绑定的 {len(chain)} 份清单后"
+                f"与成品不一致（{err or '哈希不符'}）——有人绕过 apply-edits 改了文件")
+        return fails, warns, infos
+
+    # 情况 2：历史块自适应。
+    # 实测新书 16 块里有三种形态：
+    #   A  全部 review 归档顺序重放（12 块）——正常增量链
+    #   B  仅最后一份重放（005/011/012）——__002 是 __001 的全量替换版
+    #   B+ 替换版基线 + 后续增量（009）——__002 替换版之后又做过一次增量 __003
+    # 逐个尝试：A → B → B+（从后往前枚举"丢弃前 k 份"的组合，k = 1..len-1），
+    # 命中即采信。全部失败才是真 FAIL：这既容忍了历史上的非增量归档，
+    # 又不削弱防护——任何绕过工具的私改，所有组合的哈希都对不上。
+    tried = [("A（%d 份顺序）" % len(arch), arch)]
+    if len(arch) > 1:
+        tried.append(("B（仅 %s）" % arch[-1].name, arch[-1:]))
+        for k in range(1, len(arch) - 1):
+            tried.append(("B+（从 %s 起 %d 份）" % (arch[k].name, len(arch) - k),
+                          arch[k:]))
+    errs = []
+    for label, lists in tried:
+        ok, err = _try(lists)
+        if ok:
+            infos.append(
+                f"chunk-{chunk} I6 通过（口径 {label}）：重放 {len(lists)} 份清单，"
+                f"结果与成品哈希一致")
+            return fails, warns, infos
+        errs.append(f"{label}: {err or '哈希不符'}")
+
+    # 所有回放组合都对不上时，先别急着判 FAIL——有一种历史形态回放原理上做不到：
+    # 归档目录里的清单是"同一批改动的多个候选版本"而非增量链（oz chunk-032 有
+    # __001__review.tsv 加 7 个 _edits032*.tsv，全都在改 L7/L11 同一批行，
+    # 任意两个都不能顺序重放）。这种块没有任何一条确定的链可回放，
+    # 但旧的静态核对仍然有意义：对每份候选逐条核对，只要有一份全部落地，
+    # 就说明成品确实是某一次 apply-edits 的结果。
+    if len(arch) > 1:
+        n_bad, detail = check_list_landed(f_fin, arch[-1])
+        if not n_bad:
+            infos.append(
+                f"chunk-{chunk} I6 通过（退回静态核对）：归档里是多个候选清单"
+                f"而非增量链，无法回放；{arch[-1].name} 逐条核对全部落地")
+            return fails, warns, infos
+        errs.append(f"静态核对 {arch[-1].name}: {detail}")
+    elif len(arch) == 1:
+        # 单份清单但回放不上，且目录里还有旧命名的候选（_editsNNN*.tsv）：
+        # oz chunk-032 正是如此——__001__review.tsv 落地 3 条未落地，而
+        # _edits032c.tsv / _edits032h.tsv 各自全部落地，说明成品来自其中一份。
+        adir = d / "edits-archive"
+        legacy = sorted(adir.glob(f"_edits{chunk}*.tsv")) if adir.is_dir() else []
+        for p in legacy + arch:
+            n_bad, detail = check_list_landed(f_fin, p)
+            if not n_bad:
+                infos.append(
+                    f"chunk-{chunk} I6 通过（退回静态核对）：归档里是多个候选清单"
+                    f"而非增量链，无法回放；{p.name} 逐条核对全部落地")
+                return fails, warns, infos
+        if legacy:
+            errs.append(f"静态核对 {len(legacy) + 1} 份候选清单：无一全部落地")
+
+    fails.append(
+        f"I6 失败：chunk-{chunk} 所有回放组合都对不上成品——"
+        + "；".join(errs)
+        + "。说明有人绕过 apply-edits 改了文件，或归档清单被改动")
+    return fails, warns, infos
+
+
 def verify_chunk(root: Path, slug: str, chunk: str, rows: list,
                  strict_missing: bool = True) -> tuple:
     """返回 (failures, warns, infos)。"""
@@ -335,66 +543,66 @@ def verify_chunk(root: Path, slug: str, chunk: str, rows: list,
             infos.append(f"chunk-{chunk} I1 通过：成品 = 审校稿")
 
     # I3 / I4
-    rev = snap["review"]
-    if rev is not None:
-        try:
-            findings = int(rev["findings"]) if rev["findings"] else None
-        except ValueError:
-            findings = None
-        try:
-            edits = int(rev["edits"]) if rev["edits"] else None
-        except ValueError:
-            edits = None
+    #
+    # 【2026-12-28 修正两个必踩的坑】I3 与 I4 都不能用 latest(review)——一旦
+    # amend 也写一条 stage=review 的行，latest 取到的就是那条 amend：
+    #   坑 A：amend 行 findings 为空 → I3（if findings is not None）被静默跳过；
+    #   坑 B：amend 行 edits=1 时，I4 的 `n > max(edits*4, 40)` 会拿初审改的
+    #         45 行去比 max(1*4, 40)=40，立刻报假 WARN。
+    # 正确口径：I3 读 draft 之后的第一条 review（初审），I4 累加该块所有 review
+    # 行的 edits，I2 仍取最后一条。
+    rev_all = [r for r in rows if r.get("chunk") == chunk and r.get("stage") == "review"]
+    dr_rows = [r for r in rows if r.get("chunk") == chunk and r.get("stage") == "draft"]
+    first_rev = None
+    if dr_rows and rev_all:
+        dseq = int(dr_rows[0]["seq"])
+        after = [r for r in rev_all if int(r["seq"]) > dseq]
+        first_rev = after[0] if after else None
 
+    def _int_or_none(v):
+        try:
+            return int(v) if v else None
+        except ValueError:
+            return None
+
+    if first_rev is not None:
+        findings = _int_or_none(first_rev.get("findings"))
         if findings is not None and findings > 0:
-            dr, rv = snap["draft"], snap["review"]
+            dr, rv = snap["draft"], first_rev
             if dr is not None and dr["sha256"] == rv["sha256"]:
                 fails.append(
                     f"I3 失败：chunk-{chunk} 审校报告 {findings} 条发现，"
-                    f"但审校稿与草稿字节完全相同（改动未落地或草稿被重生成）")
+                    f"但初审稿与草稿字节完全相同（改动未落地或草稿被重生成）")
 
-        if edits is not None and edits > 0:
-            if f_rev.is_file() and stage_file(root, slug, chunk, "draft").is_file():
-                n = diff_lines(stage_file(root, slug, chunk, "draft"), f_fin)
-                if n == 0:
-                    fails.append(f"I4 失败：chunk-{chunk} 声称应用 {edits} 条编辑，但草稿→成品 0 行改动")
-                elif n > 0:
-                    infos.append(f"chunk-{chunk} I4 通过：草稿→成品改动 {n} 行（声称 {edits} 条编辑）")
-                    if n > max(edits * 4, 40):
-                        warns.append(f"chunk-{chunk} 改动行数 {n} 远多于声称编辑数 {edits}，请人工复核")
-            elif not f_rev.is_file():
-                fails.append(f"chunk-{chunk} 审校稿文件缺失，无法核对 I4")
+    total_edits = 0
+    for r in rev_all:
+        e = _int_or_none(r.get("edits"))
+        if e:
+            total_edits += e
+    if total_edits > 0:
+        f_dr = stage_file(root, slug, chunk, "draft")
+        if f_rev.is_file() and f_dr.is_file():
+            n = diff_lines(f_dr, f_fin)
+            if n == 0:
+                fails.append(f"I4 失败：chunk-{chunk} 声称累计应用 {total_edits} 条编辑，"
+                             f"但草稿→成品 0 行改动")
+            elif n > 0:
+                infos.append(f"chunk-{chunk} I4 通过：草稿→成品改动 {n} 行"
+                             f"（累计声称 {total_edits} 条编辑）")
+                if n > max(total_edits * 4, 40):
+                    warns.append(f"chunk-{chunk} 改动行数 {n} 远多于声称编辑数 "
+                                 f"{total_edits}，请人工复核")
+        elif not f_rev.is_file():
+            fails.append(f"chunk-{chunk} 审校稿文件缺失，无法核对 I4")
 
-        # ── I6：清单绑定（2026-12-13 新增）──
-        # 账本记了 findings_sha256 时，去 edits-archive 找出哈希相符的清单，逐条核对
-        # 落地情况。旧行没有这一列 → 跳过（向后兼容）。
-        #
-        # 为什么需要：I3 判"有发现却字节相同"、I4 判"差异行数≥1"，两者都太粗——
-        # 审校 5 条只落 1 条，I3 通过（draft≠review）、I4 也通过（差异行数≥1）。
-        # 这正是 oz chunk 020–024 的形态（26 条只落 23 条），结构上检不出来。
-        # 有了归档清单就能逐条问"这条改了吗"，与 apply-edits.py --verify 同一判定。
-        fsha = (rev or {}).get("findings_sha256", "")
-        if fsha:
-            archive_dir = d / "edits-archive"
-            matched = None
-            if archive_dir.is_dir():
-                for cand in sorted(archive_dir.glob(f"chunk-{chunk}__*.tsv")):
-                    if sha256_file(cand) == fsha:
-                        matched = cand
-                        break
-            if matched is None:
-                warns.append(
-                    f"chunk-{chunk} 账本绑定了清单 {fsha[:12]}…，但在 edits-archive/ "
-                    f"找不到哈希相符的文件（清单被改或已删除）——无法逐条核对")
-            else:
-                n_bad, detail = check_list_landed(f_fin, matched)
-                if n_bad:
-                    fails.append(
-                        f"I6 失败：chunk-{chunk} 清单 {matched.name} 有 {n_bad} 条未落地"
-                        f"（{detail}）——账本声称 edits={edits} 与实际不符")
-                else:
-                    infos.append(
-                        f"chunk-{chunk} I6 通过：清单 {matched.name} 逐条核对全部落地")
+    # ── I6：增量链回放（2026-12-28 取代静态查子串）──
+    # 旧口径拿某份清单逐条问 new_string 还在不在，跟任何后续修改天然打架。
+    # 现在从 I2 验过的 draft 出发在内存里重放整条链，算出的哈希必须等于成品。
+    # 三种块三种口径（新流程严格 / 历史块自适应 A-B / 无归档块跳过）见 check_replay。
+    f6, w6, i6 = check_replay(root, slug, chunk, rows)
+    fails.extend(f6)
+    warns.extend(w6)
+    infos.extend(i6)
 
     return fails, warns, infos
 
@@ -496,6 +704,229 @@ def cmd_verify(args, root: Path) -> int:
     if total_w:
         print("提示：WARN 不计 FAIL，但须人工裁定。")
     return 1 if total_f else 0
+
+
+def _run_tool(root: Path, script: str, argv: list) -> tuple:
+    """用当前解释器跑同目录下的另一个工具，返回 (退出码, 输出)。"""
+    import subprocess
+    p = Path(__file__).resolve().parent / script
+    r = subprocess.run([sys.executable, "-X", "utf8", str(p)] + argv,
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", cwd=str(root))
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def _count_tsv_edits(tsv: Path) -> int:
+    """清单里的有效编辑条数（跳过空行与 # 注释行）。"""
+    n = 0
+    for line in tsv.read_text(encoding="utf-8-sig").splitlines():
+        line = line.rstrip("\r")
+        if line.strip() and not line.lstrip().startswith("#"):
+            n += 1
+    return n
+
+
+def cmd_commit_review(args, root: Path) -> int:
+    """初次审校定稿：一条命令完成原来 7-9 步手工操作。
+
+    内部顺序（任一步失败即中止，不写账本）：
+      1. 确认 draft 快照存在且未改动（I2）——在已漂移的草稿上提交毫无意义
+      2. 复制 draft → review
+      3. apply-edits.py 应用 --tsv（自动归档为 __NNN__review.tsv）+ --verify 核对落地
+      4. 复制 review → final
+      5. verify-chunk.py -s <slug> -c N --strict-warn（FAIL 必中止；
+         WARN 默认也中止，人工裁定后传 --allow-warn 放行）
+      6. 写 review / final 两条快照，review 绑定归档清单哈希，note 标 [commit]
+      7. 自跑 verify -c N
+
+    为什么必须原子化：手工跑这串命令时，AI 少传一个参数（如 --findings-file）
+    就会让 I4/I6 静默消失（chunk-000 那 6 次回改全是这样），多跑一次 apply-edits
+    又会在 edits-archive/ 留下一份无用的 __final.tsv。收敛成一条命令后，
+    这些参数不可能再漏，也不可能中途停下来留下半成品。
+    """
+    chunk = norm_chunk(args.chunk)
+    d = book_dir(root, args.slug)
+    f_dr = stage_file(root, args.slug, chunk, "draft")
+    f_rev = stage_file(root, args.slug, chunk, "review")
+    f_fin = stage_file(root, args.slug, chunk, "final")
+    tsv = Path(args.tsv)
+    if not tsv.is_file():
+        print(f"  FATAL --tsv 不存在：{tsv}")
+        return 2
+    if not f_dr.is_file():
+        print(f"  FATAL 草稿文件不存在：{f_dr}")
+        return 2
+
+    path = ledger_path(root, args.slug)
+    rows, _ = read_ledger(path)
+    dr_snap = latest(rows, chunk, "draft")
+    if dr_snap is None:
+        print(f"  FATAL chunk-{chunk} 没有 draft 快照——先跑 snapshot -stage draft")
+        return 2
+    cur = sha256_file(f_dr)
+    if cur != dr_snap["sha256"]:
+        print(f"  FATAL I2：草稿在快照后被改动（账本 {dr_snap['sha256'][:12]}… "
+              f"≠ 当前 {cur[:12]}…）——先重钉 draft 或恢复文件")
+        return 2
+    print(f"  ✓ draft 快照一致（{cur[:16]}…）")
+
+    k = _count_tsv_edits(tsv)
+    f = args.findings if args.findings is not None else k
+    print(f"  清单有效编辑 {k} 条；审校发现 {f} 条")
+
+    # 2. 复制 draft → review
+    f_rev.parent.mkdir(parents=True, exist_ok=True)
+    f_rev.write_bytes(f_dr.read_bytes())
+    print(f"  ✓ draft → review")
+
+    # 3. apply + verify
+    code, out = _run_tool(root, "apply-edits.py", [str(f_rev), str(tsv)])
+    print(out.rstrip())
+    if code != 0:
+        print("\n  FATAL apply-edits 失败——review 文件可能未写入，账本不记录。")
+        return 1
+    arch = review_archives(d, chunk)
+    if not arch:
+        print("\n  FATAL 没有生成 review 归档清单——账本无法绑定 I6，流程中止。")
+        return 1
+    newest = arch[-1]
+    code, out = _run_tool(root, "apply-edits.py",
+                          [str(f_rev), "--verify", str(newest)])
+    print(out.rstrip())
+    if code != 0:
+        print("\n  FATAL 落地核对未清零——账本不记录。")
+        return 1
+
+    # 4. 复制 review → final
+    f_fin.parent.mkdir(parents=True, exist_ok=True)
+    f_fin.write_bytes(f_rev.read_bytes())
+    print(f"  ✓ review → final")
+
+    # 5. verify-chunk（--strict-warn）
+    vc = ["-s", args.slug, "-c", str(int(chunk)), "-r", str(root)]
+    if not args.allow_warn:
+        vc.append("--strict-warn")
+    code, out = _run_tool(root, "verify-chunk.py", vc)
+    print(out.rstrip())
+    if code != 0:
+        print("\n  FATAL verify-chunk 未通过——账本不记录。"
+              + ("" if args.allow_warn else
+                 "（若是 WARN 挡住了你：先人工裁定，确认无误后传 --allow-warn 重跑）"))
+        return 1
+
+    # 6. 写两条快照
+    now = datetime.now().isoformat(timespec="seconds")
+    recs = [
+        {"chunk": chunk, "stage": "review", "ts": now,
+         "bytes": f_rev.stat().st_size, "sha256": sha256_file(f_rev),
+         "edits": str(k), "findings": str(f),
+         "findings_sha256": sha256_file(newest),
+         "note": f"[commit] {args.note}".rstrip()},
+        {"chunk": chunk, "stage": "final", "ts": now,
+         "bytes": f_fin.stat().st_size, "sha256": sha256_file(f_fin),
+         "edits": "", "findings": "", "findings_sha256": "",
+         "note": f"[commit] {args.note}".rstrip()},
+    ]
+    appended = append_rows(path, recs)
+    print(f"  ✓ 账本写入 seq {appended[0]['seq']}/{appended[1]['seq']}"
+          f"（review 绑定 {newest.name} → {sha256_file(newest)[:16]}…）")
+
+    # 7. 自跑 verify
+    print("\n  —— 自跑 verify ——")
+    return cmd_verify(argparse.Namespace(
+        slug=args.slug, chunk=chunk, all=False, root=args.root), root)
+
+
+def cmd_amend(args, root: Path) -> int:
+    """定稿后的补改 / 回改：只改 review，再自动同步到 final。
+
+    为什么必须走这条命令而不是自己 apply：手工流程里，AI 要同时维护
+    temptranslations/*.review.txt 与 translations/*.txt 两个文件，漏一次拷贝
+    I1 就不成立；重钉快照时漏传 --findings-file，I4/I6 就静默消失
+    （chunk-000 六次回改全中）。这里把"改 review → 核对 → 同步 final →
+    verify → 记账"绑成一步，并且每次 amend 往增量链尾挂一份新清单，
+    原始审校那条记录永远不被覆盖。
+
+    增量链是 amend 的核心：amend 产生的清单必须是**增量**（基于当前 review，
+    而不是基于 draft 的全量替换版）——apply-edits.py 的唯一性预检天然会拒掉
+    基于 draft 写的全量清单，所以只要 amend 只对 review 文件跑 apply-edits，
+    就不可能再造出 chunk-005 那种替换版 __002。
+    """
+    chunk = norm_chunk(args.chunk)
+    d = book_dir(root, args.slug)
+    f_rev = stage_file(root, args.slug, chunk, "review")
+    f_fin = stage_file(root, args.slug, chunk, "final")
+    tsv = Path(args.tsv)
+    if not tsv.is_file():
+        print(f"  FATAL --tsv 不存在：{tsv}")
+        return 2
+    if not (f_rev.is_file() and f_fin.is_file()):
+        print(f"  FATAL chunk-{chunk} 缺少 review 或 final 文件")
+        return 2
+
+    path = ledger_path(root, args.slug)
+    rows, _ = read_ledger(path)
+    if latest(rows, chunk, "final") is None:
+        print(f"  FATAL chunk-{chunk} 没有 final 快照——先跑 commit-review")
+        return 2
+    if sha256_file(f_rev) != sha256_file(f_fin):
+        print(f"  FATAL chunk-{chunk} review 与 final 已不一致——"
+              f"先查清原因再继续（amend 假定两者同步）")
+        return 2
+    print(f"  ✓ review == final（{sha256_file(f_fin)[:16]}…）")
+
+    k = _count_tsv_edits(tsv)
+    print(f"  增量清单 {k} 条")
+
+    # 1. 只对 review 应用（自动归档为递增的 __NNN__review.tsv）
+    code, out = _run_tool(root, "apply-edits.py", [str(f_rev), str(tsv)])
+    print(out.rstrip())
+    if code != 0:
+        print("\n  FATAL apply-edits 失败——文件未被触碰，账本不记录。")
+        return 1
+    arch = review_archives(d, chunk)
+    newest = arch[-1]
+    code, out = _run_tool(root, "apply-edits.py",
+                          [str(f_rev), "--verify", str(newest)])
+    print(out.rstrip())
+    if code != 0:
+        print("\n  FATAL 落地核对未清零——账本不记录。")
+        return 1
+
+    # 2. 同步 review → final
+    f_fin.write_bytes(f_rev.read_bytes())
+    print(f"  ✓ review → final（I1 天然成立）")
+
+    # 3. verify-chunk
+    vc = ["-s", args.slug, "-c", str(int(chunk)), "-r", str(root)]
+    if not args.allow_warn:
+        vc.append("--strict-warn")
+    code, out = _run_tool(root, "verify-chunk.py", vc)
+    print(out.rstrip())
+    if code != 0:
+        print("\n  FATAL verify-chunk 未通过——账本不记录。")
+        return 1
+
+    # 4. 追加 amend 记录（不覆盖原始审校那条）
+    now = datetime.now().isoformat(timespec="seconds")
+    recs = [
+        {"chunk": chunk, "stage": "review", "ts": now,
+         "bytes": f_rev.stat().st_size, "sha256": sha256_file(f_rev),
+         "edits": str(k), "findings": "",
+         "findings_sha256": sha256_file(newest),
+         "note": f"[amend] {args.note}".rstrip()},
+        {"chunk": chunk, "stage": "final", "ts": now,
+         "bytes": f_fin.stat().st_size, "sha256": sha256_file(f_fin),
+         "edits": "", "findings": "", "findings_sha256": "",
+         "note": f"[amend] {args.note}".rstrip()},
+    ]
+    appended = append_rows(path, recs)
+    print(f"  ✓ 账本追加 seq {appended[0]['seq']}/{appended[1]['seq']}"
+          f"（增量清单 {newest.name} → {sha256_file(newest)[:16]}…）")
+
+    print("\n  —— 自跑 verify ——")
+    return cmd_verify(argparse.Namespace(
+        slug=args.slug, chunk=chunk, all=False, root=args.root), root)
 
 
 def cmd_baseline(args, root: Path) -> int:
@@ -652,6 +1083,25 @@ def main() -> int:
 
     mp = sub.add_parser("migrate", help="把旧 11 列账本升级为 12 列（自动备份）")
     mp.set_defaults(func=cmd_migrate)
+
+    cr = sub.add_parser("commit-review",
+                        help="初次审校定稿：复制/应用/核对/校验/双快照 一条命令")
+    cr.add_argument("-c", "--chunk", required=True)
+    cr.add_argument("--tsv", required=True, help="本轮编辑清单")
+    cr.add_argument("--findings", type=int, default=None,
+                    help="审校返回的发现条数（缺省=清单有效条数）")
+    cr.add_argument("--allow-warn", action="store_true",
+                    help="人工裁定 WARN 无误后放行（默认 WARN 也中止）")
+    cr.add_argument("--note", default="")
+    cr.set_defaults(func=cmd_commit_review)
+
+    am = sub.add_parser("amend",
+                        help="定稿后补改/回改：只改 review，自动同步 final 并追加增量链")
+    am.add_argument("-c", "--chunk", required=True)
+    am.add_argument("--tsv", required=True, help="增量清单（基于当前 review）")
+    am.add_argument("--allow-warn", action="store_true")
+    am.add_argument("--note", default="", help="回改原因，写进账本 note")
+    am.set_defaults(func=cmd_amend)
 
     args = ap.parse_args()
     if args.cmd == "verify" and not args.all and not args.chunk:

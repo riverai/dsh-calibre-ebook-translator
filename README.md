@@ -367,9 +367,18 @@ persona 的 Config 只有 `prefix` / `suffix` / `complete` / `includeRuntimeCont
 - **引号形态陷阱防护**：ASCII `"` (U+0022) 与全角 `""` (U+201C/U+201D) 肉眼相同但字节不同，手打 old_string 必然出错。脚本自动剥离 BOM 和 CR，但引号形态须从文件实读或按码位构造
 - **`--fix-quotes`**：ASCII 双引号按开/关方向交替转为全角（只动双引号，保留英文撇号如 `Swann's Way`）
 - **回改双写**：回改触及成品时，同一份 TSV 要同时应用到 `translations/` 和 `temptranslations/.review.txt`，然后跑 verify-chunk.py 确保审校稿→成品逐字一致
-- **自动归档（v2.2 新增）**：成功后自动把 TSV 复制到 `books/<slug>/edits-archive/chunk-NNN__序号__stage.tsv`——**"用完即删"改为自动归档**，清单与成品同寿命，账本才可能用哈希把它钉住。归档失败绝不影响编辑本身
+- **自动归档（v2.2 新增，v2.8 收紧）**：成功后自动把 TSV 复制到 `books/<slug>/edits-archive/chunk-NNN__序号__review.tsv`——**"用完即删"改为自动归档**，清单与成品同寿命，账本才可能用哈希把它钉住。归档失败绝不影响编辑本身。
+    **v2.8 起只归档 review 阶段的清单**：实测 write-your-novel 的 `edits-archive/` 已经堆出 **12 个 `chunk-000__NNN__final.tsv`** 和若干 `__draft.tsv`——那些清单对回放毫无意义（回放只吃 review 链），却让目录变成噪音，也让人分不清哪一份才是真正的审校清单。现在 **draft 不归档**（草稿快照在它之后才生成，归档一个当时就被覆盖的中间态没意义）；**final 默认不归档并警告**（定稿后的修改应走 `hash-ledger.py amend`，它只改 review 再复制到 final），确需归档要显式传 `--archive-final`。历史垃圾归档保留不删——回放只按账本绑定的 `findings_sha256` 取 `__review.tsv`，那些文件不在链里，自然被跳过。
 
 输入为 TSV 文件（`old_string<TAB>new_string<TAB>note<TAB>occurrence<TAB>must_not`），**不要用完即删**（脚本会自动归档）。第 5 列 `must_not` 可选：填上"该旧写法在成品里必须已经消失"，`--verify` 就会把它的残留判为 **NOT LANDED**（确定）而非 SUSPECT（靠猜）。
+
+#### `replay_tsv()` — 回放的唯一入口（v2.8 新增）
+
+`hash-ledger.py` 的增量链回放**必须**通过 `importlib` 调用本脚本的 `load_edits()` + `apply_one()`（已封装成 `replay_tsv(text, tsv_path)`），**不得自己重写一遍替换逻辑**。理由：回放算出的字节必须与落盘写回的字节**完全一致**，否则换行处理、BOM、偏移算法的任何细节差异都会让回放校验在**毫无篡改的情况下报假 FAIL**。
+
+落盘口径（回放必须对齐）：读 `read_text(encoding="utf-8")`、写 `write_text(t, encoding="utf-8", newline="")`。
+
+实测：复用本函数后，全书 16 块的重放结果与手写回放**完全一致**（12 块成功、4 块全量替换版失败），证明字节同源。
 
 #### `--verify` 落地核对（v2.0 新增）
 
@@ -527,18 +536,61 @@ v1.2 新增了七项**不依赖术语表**的检查（G-M），直接对比源�
 
 按块号顺序拼接所有 `translations/chunk-NNN.txt` 为 `translations/_full.txt`。导出前先确认占位符已清零，导出时报告回改汇总和待裁定条目。
 
-### hash-ledger.py — 过程审计（v2.2 新增）
+### hash-ledger.py — 过程审计（v2.2 新增，v2.9 原子化 + 回放）
 
 **verify-chunk 查"文件对不对"，hash-ledger 查"过程有没有走样"。** 它把草稿/审校稿/成品各钉一个 SHA-256 快照进 append-only 链式账本 `books/<slug>/hashes.tsv`，再按需校验不变量。
 
     python hash-ledger.py -s <slug> snapshot -c N -stage draft
-    python hash-ledger.py -s <slug> snapshot -c N -stage review --edits K --findings F --findings-file books/<slug>/edits-archive/chunk-NNN__001__review.tsv
-    python hash-ledger.py -s <slug> snapshot -c N -stage final
+    python hash-ledger.py -s <slug> commit-review -c N --tsv _editsNNN.tsv --findings F   # 复制+应用+核对+校验+双快照，原子（v2.9）
+    python hash-ledger.py -s <slug> amend -c M --tsv _fix.tsv --note "回改:原因"            # 定稿后补改，原子（v2.9）
     python hash-ledger.py -s <slug> verify -c N          # 单块
     python hash-ledger.py -s <slug> verify --all         # 全书；每 10 块与导出前必跑，FAIL 必须为 0
     python hash-ledger.py -s <slug> migrate              # 旧 11 列账本升级为 12 列（自动备份）
 
 **为什么需要它（chunk 013 事故）**：审校返回意见后，agent 没有用 apply-edits.py 应用，而是**改了生成脚本、重新生成整块草稿**，再复制为审校稿与成品。verify-chunk 报"草稿→成品改动 0 行"，审校工作完全不可见；译文恰好正确，但没人能从文件看出这块被重做过。账本让这类事件可见。
+
+#### 两条原子命令（v2.9 新增）
+
+原来完成一次审校要手工敲 **Copy → apply-edits → --verify → verify-chunk → Copy final → verify-chunk → snapshot review → snapshot final → verify** 共 7–9 步，每步一轮"深度思考 + 网关限流排队"，20 轮就是十几分钟纯等待；更糟的是**少传一个参数就静默降级**——chunk-000 那 6 次回改重钉时没带 `--edits` / `--findings-file`，于是 I4 和 I6 直接消失，只剩 I1。
+
+现在收口成两条命令，**任一步失败就不写账本**，半成品永远不可能看起来"已记录"：
+
+| 命令 | 内部按序执行 |
+|---|---|
+| `commit-review` | 验 draft 快照未漂移（I2）→ 复制 draft→review → apply-edits 应用并归档 → `--verify` 核对落地 → 复制 review→final → `verify-chunk --strict-warn` → 写 review/final 双快照并绑定清单哈希 → 自跑 verify |
+| `amend` | 检查 review==final 未漂移 → **只对 review** 应用增量清单（自动归档为 `__002`/`__003`…）→ `--verify` → 复制 review→final（I1 天然成立）→ `verify-chunk --strict-warn` → **追加** `[amend]` 记录（不覆盖原始审校那条） |
+
+`K`（采纳条数）现在由脚本数 TSV 的非注释行得出，**不再是自称**。`--strict-warn` 让未裁定的 WARN 也中止提交（人工裁定后传 `--allow-warn` 放行），不必去解析中文输出猜有没有 WARN。
+
+**amend 的清单必须是增量的**（基于当前 review，而非基于 draft 的全量替换版）——apply-edits 的唯一性预检天然会拒掉基于 draft 写的清单，因为那些 old_string 在 review 里已不存在。这就是**chunk-005 那种替换版 `__002` 不可能再被造出来**的机制。
+
+#### I6 改成增量链回放（v2.9）
+
+**旧口径的病**：拿一份归档清单逐条问"new_string 还在不在成品里"。这跟任何后续修改天然打架——只要 scan 抓到同一行要补改、或回改动到那一行，原来的 new_string 就没了，I6 立刻假报错。实测 chunk-005 就是这么被逼到**绕过 apply-edits 硬改文件、还亲手改归档凑账本**的（那次碰巧没炸）。
+
+**新口径**：从 I2 验过的 draft 出发，在内存里**按顺序重放**所有绑定清单，算出的 SHA-256 必须严格等于成品。
+
+- 同一行改十遍**零误报**（L23 先 A→B 再 B→C，draft 顺着跑下来正好是 C）
+- 任何绕过 apply-edits 的私改，**哈希必对不上**，直接 FAIL
+- 回改只是往链尾挂一份增量清单，**I4/I6 永不消失**
+
+回放通过 `importlib` 复用 apply-edits 的 `load_edits`/`apply_one`——**自己重写替换逻辑会让"回放算出的字节"与"落盘写回的字节"因换行/BOM/偏移算法差异对不上，在毫无篡改的情况下报假 FAIL**。
+
+**三种块三种口径**：
+
+| 块 | 口径 |
+|---|---|
+| 新流程块（note 带 `[commit]`/`[amend]`） | **严格**：按账本绑定的 `findings_sha256` 顺序取清单重放，且 `edits-archive/` 里任何未入账的 review 归档都判 FAIL（既防私自塞归档，也防改归档） |
+| 历史块 | **自适应**：A（全链顺序）→ B（仅最后一份）→ B+（从后往前枚举后缀）。实测 16 块里 12 块是链、4 块是全量替换版 `__002`、其中 1 块在替换版之后还接了增量。全部组合都失败才退回静态核对——那只对"归档是候选清单而非链"的块有效（oz chunk-032 有 `__001__review.tsv` 加 7 个 `_edits032*.tsv`，全在改同一批行，任意两个都不能顺序重放） |
+| 无归档块（早期 oz） | **跳过**，不是失败 |
+
+**七本书实测全部 FAIL 0。**
+
+#### I3 / I4 不能读 latest(review)（v2.9 修掉的坑）
+
+一旦 amend 追加第二条 review 行，`latest(review)` 取到的就是那条 amend：它的 `findings` 为空 → **I3 被静默跳过**；它的 `edits=1` → I4 的启发式 `n > max(edits*4, 40)` 会在初审改了 45 行时**报假 WARN**。
+
+正确口径：**I3 读 draft 之后的第一条 review，I4 累加该块所有 review 行的 edits，I2 仍取最后一条。**
 
 **六条不变量**：
 
@@ -546,18 +598,16 @@ v1.2 新增了七项**不依赖术语表**的检查（G-M），直接对比源�
 |---|---|---|
 | **I1** | 成品 == 审校稿逐字一致 | 成品不是从审校稿复制的 |
 | **I2** | 草稿当前 hash == 账本最新 draft 快照 | **送审后重写/重生成草稿**（chunk 013） |
-| **I3** | `findings>0` 时 `draft != review` | 有发现却零改动 |
-| **I4** | `edits>0` 时草稿→成品差异行数 ≥ 1 | 声称应用了编辑但成品没变 |
+| **I3** | `findings>0` 时 `draft != review`（读**首条** review） | 有发现却零改动 |
+| **I4** | 累计 `edits>0` 时草稿→成品差异行数 ≥ 1 | 声称应用了编辑但成品没变 |
 | **I5** | 账本 prev 连续、全部 rowhash 可复算 | 账本被改/删/插 |
-| **I6** | 绑定了清单时，清单每一条都必须落地 | **部分落地**（26 条只落 23 条） |
+| **I6** | 从 draft 重放绑定清单，结果必须逐字等于成品 | **绕过工具私改 / 部分落地**（26 条只落 23 条） |
 
-**为什么必须有 I6**：I3 与 I4 结构上太粗——审校 5 条只落 1 条时，`draft != review` 让 I3 通过、差异行数 ≥1 让 I4 也通过。这正是 oz chunk 020–024 的形态（26 条发现、23 条落地）。把清单用 SHA-256 钉住再逐条核对才补得上这个洞；判定与 `apply-edits.py --verify` 完全同口径，账本与编辑工具不会各判各的。
-
-**清单绑定**：review 快照时带 `--findings-file` 指向归档 TSV，脚本把它的哈希写进账本——**`edits=18` 不再是自称**，清单被钉住、可事后反查、不可悄悄替换。若 verify 时在 `edits-archive/` 找不到哈希相符的文件，报 WARN。旧账本无此列时正常读取，跑一次 `migrate` 即可升级。
+**为什么必须有 I6**：I3 与 I4 结构上太粗——审校 5 条只落 1 条时，`draft != review` 让 I3 通过、差异行数 ≥1 让 I4 也通过。这正是 oz chunk 020–024 的形态（26 条发现、23 条落地）。回放把"清单与成品是否对得上"变成一个哈希等式，才真正补得上这个洞。
 
 **基线不是实时锚点**：`baseline` 记录的是"这些文件**现在**长这样"，不是"当时流水线是这样走的"。`verify --all` 会单列哪些块只有事后基线——**I2 对这些块没有防护力**。oz 那 45 条基线时间戳全是同一秒，正是事后补记的证明。
 
-**规则**：绝不手改 `hashes.tsv`（任何改动都会触发 I5）；重出草稿需要重新 snapshot draft 并带 `--note` 说明原因——**这不是"洗掉"而是"留痕"**，账本会保留两条 draft 记录；每 10 块与导出前必须 `verify --all` 且 FAIL 0。
+**规则**：绝不手改 `hashes.tsv` 或 `edits-archive/`（任何改动都会触发 I5 / I6）；重出草稿需要重新 snapshot draft 并带 `--note` 说明原因——**这不是"洗掉"而是"留痕"**，账本会保留两条 draft 记录；每 10 块与导出前必须 `verify --all` 且 FAIL 0。
 
 **关于重出草稿为什么不设人工闸门**：人工确认会打断托管翻译流程，而真正该防的是**后果**（声称改了却没落地），不是**动作**。I6 逐条核对清单正是防后果——它比"禁止重出草稿"更有效，且不打断流程。
 
@@ -580,6 +630,14 @@ v1.2 新增了七项**不依赖术语表**的检查（G-M），直接对比源�
 | **E decisions.log** | 存在性与字段数（只查格式，不判内容） |
 
 **标题粘连（v2.4 新增）**：memory.md 追加时若漏了开头换行，`## Chunk NNN` 会粘在上一段行尾（oz 15 处、storydeal 3 处）。内容没丢（append-only 完好），但机器解析会漏掉这些块——**包括本 lint 自己的段落统计**，于是"progress 缺块"这类告警可能误判。lint 现在显式报出。判据是"标题标记不在行首"；statusgame 的 `### Chunk NNN` 三级标题写法属该书自己的体例，不算缺陷。
+
+**账本 note 列按列数判断（v2.8 修复）**：`baseline-only` 检测要读 note 列，而 note 的位置随账本格式变化——**11 列旧格式（oz）在 `r[8]`，12 列新格式（含 `findings_sha256`）在 `r[9]`**。原代码写成 `r[8] if len(r) > 8 else r[9]`，而 `len(r) > 8` 在两种格式下恒成立，所以永远走 `r[8]`：11 列碰巧正确，**12 列取到的是 `findings_sha256` 而不是 note，baseline 检测在新账本上静默失效**。修法是按列数判断：
+
+```python
+notes = [r[9] if len(r) >= 12 else (r[8] if len(r) > 8 else "") for r in c_rows]
+```
+
+崩溃复现：12 列行旧代码取到 `'FSHA'`（识别 baseline: False，漏判），新代码取到 `'baseline(post-hoc)'`（True）；11 列行两者都对。新书账本一直没被误判纯属哈希值里不含 "baseline" 字样——**bug 一直在，只是没触发**。
 
 **三级判定（为什么必须分三级）**：本项目的书跨度很大——oz 有完整 reports + 账本，storyscience 用 4 列表，nwtrs / storydeal / how-to-devalue 根本没有 reports.md（机制加入前译的）。把"历史遗留"与"流程真漏了"混为一谈，老书会刷屏 FAIL 而真问题被淹没。所以：
 
@@ -618,8 +676,12 @@ oz 那 5 处补落地当年是**人工**补记账本（seq 84–87）的；写�
 - prefix 标题缩进必须正好 16 空格、行尾统一 LF
 - YAML 验证必须用 DSH 自己的 schema（裸 js-yaml 会在 `!!js` 标签上失败）
 - 改协议的纪律：备份 → diff 复核删除行 → 验证 → 同步 README → 升版本
+- **新加硬规则前自查是否与既有规则冲突**——v2.7 初稿写 `Leave NO _tmp_*.py, ever.`，与 Editing discipline 的"throwaway scripts are fine and expected"直接打架，自查时才发现
+- **`tool-fs` 的 `applyPatch: false` 锁定**——官方 `apply_patch` 在 `dsh-base` 与 Web `standard` preset 上是开着的（默认 false，但 base 启用它）；本 preset 显式写 false，防止升级后它带着"优先用我"的系统提示词进翻译会话。详见 MAINTAINING.md §4b
 
-本文件刻意**不叫 `AGENTS.md`**：DSH 的 `agent-instructions` 会从工作目录逐级向上收集 `AGENTS.md` / `CLAUDE.md`，而本包目录与翻译工作区不同父目录——若放进工作区，会污染那里所有会话（书籍翻译、以及任何别的事）。
+改动历史见 **[CHANGELOG.md](CHANGELOG.md)**——它记的是「什么时候改了什么、触发了什么真实问题、怎么验证的」，是 `MAINTAINING.md`（规则）的时间维度补充。
+
+这两个文件都刻意**不叫 `AGENTS.md`**：DSH 的 `agent-instructions` 会从工作目录逐级向上收集 `AGENTS.md` / `CLAUDE.md`，而本包目录与翻译工作区不同父目录——若放进工作区，会污染那里所有会话（书籍翻译、以及任何别的事）。它们**不会自动读入**，改协议前请主动读。
 
 ## 许可证
 

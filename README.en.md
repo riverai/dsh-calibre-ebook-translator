@@ -299,6 +299,19 @@ All batch edits **must** go through this tool. Uniqueness assertion (exactly onc
 
 **Two remedies, pick by situation**: if both edits target the **same place** (one wants the whole line, the other a word inside it) → merge them into **one** whole-line edit whose `new` chains the replaces; if they target **different places** and merely happen to have a containment relation → either split them into separate batches applied one after another, or give one of them an occurrence spec (`all` / `k`).
 
+**Automatic archiving (new in v2.2, tightened in v2.8)**: after a successful apply, the TSV is copied to `books/<slug>/edits-archive/chunk-NNN__seq__review.tsv` — **"delete after use" became "archive automatically"**, so the list lives as long as the book and the ledger can pin it by hash. Archiving never fails the edit itself.
+    **From v2.8 only review-stage lists are archived**: write-your-novel's `edits-archive/` had already accumulated **12 `chunk-000__NNN__final.tsv` files** plus several `__draft.tsv` — those lists are meaningless for replay (replay only consumes the review chain), yet they turn the directory into noise and make it unclear which file is the real review list. Now **draft is not archived** (the draft snapshot is taken after it, so archiving an already-superseded intermediate state is pointless); **final is not archived by default and warns instead** (post-finalisation changes should go through `hash-ledger.py amend`, which edits review and then copies to final) — pass `--archive-final` to override. Historical junk archives are kept, not deleted: replay only fetches `__review.tsv` by the `findings_sha256` bound in the ledger, so those files are never in the chain and are skipped naturally.
+
+**Input** is a TSV file (`old_string<TAB>new_string<TAB>note<TAB>occurrence<TAB>must_not`); **do not delete it after use** (it is archived automatically). The 5th column `must_not` is optional: put the old wording there when it must be gone from the final, and `--verify` then reports its survival as **NOT LANDED** (certain) rather than SUSPECT (a guess).
+
+#### `replay_tsv()` — the only entry point for replay (new in v2.8)
+
+`hash-ledger.py`'s incremental-chain replay **must** call this script's `load_edits()` + `apply_one()` through `importlib` (already wrapped as `replay_tsv(text, tsv_path)`) and **must not re-implement the replacement logic**. Reason: the bytes replay computes must be **identical** to the bytes written to disk — otherwise any difference in newline handling, BOM or offset arithmetic makes replay verification report a false FAIL **with no tampering at all**.
+
+The on-disk contract (replay must match it): read `read_text(encoding="utf-8")`, write `write_text(t, encoding="utf-8", newline="")`.
+
+Measured: reusing this function reproduced the hand-written replay result across all 16 chunks **exactly** (12 succeed, 4 full-replacement archives fail), which proves the bytes are the same.
+
 #### `--verify` landed check (new in v2.0)
 
     python apply-edits.py <target> --verify <tsv>
@@ -454,13 +467,56 @@ Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Con
 **verify-chunk checks whether the FILES are right; hash-ledger checks whether the PROCESS was followed.** It pins a SHA-256 snapshot of draft / review / final into an append-only chained ledger `books/<slug>/hashes.tsv` and verifies invariants on demand.
 
     python hash-ledger.py -s <slug> snapshot -c N -stage draft
-    python hash-ledger.py -s <slug> snapshot -c N -stage review --edits K --findings F --findings-file books/<slug>/edits-archive/chunk-NNN__001__review.tsv
-    python hash-ledger.py -s <slug> snapshot -c N -stage final
+    python hash-ledger.py -s <slug> commit-review -c N --tsv _editsNNN.tsv --findings F   # copy+apply+verify+pin, atomic (v2.9)
+    python hash-ledger.py -s <slug> amend -c M --tsv _fix.tsv --note "reason"              # post-final change, atomic (v2.9)
     python hash-ledger.py -s <slug> verify -c N          # one chunk
     python hash-ledger.py -s <slug> verify --all         # whole book; mandatory every 10 chunks and before export, FAIL must be 0
     python hash-ledger.py -s <slug> migrate              # upgrade an old 11-column ledger to 12 columns (auto-backs-up)
 
 **Why it exists (chunk 013 incident)**: after the review returned its findings, the agent did not apply them with apply-edits.py — it edited its generation script and **REGENERATED the whole draft**, then copied that as review and final. verify-chunk reported "draft to final changed lines: 0", so the review work was invisible; the text happened to be correct, but nothing could show the block had been redone. The ledger makes that class of event visible.
+
+#### Two atomic commands (new in v2.9)
+
+Finishing a review used to mean hand-running **Copy → apply-edits → --verify → verify-chunk → Copy final → verify-chunk → snapshot review → snapshot final → verify**: 7–9 steps, each costing a round of deliberation plus gateway queueing (20 rounds is a quarter of an hour of pure waiting). Worse, **omitting one argument degrades silently** — chunk-000's six 回改 re-pins left out `--edits` / `--findings-file`, so I4 and I6 vanished and only I1 remained.
+
+They are now two commands, and **the ledger is not written if any step fails**, so a half-finished chunk can never look recorded:
+
+| Command | Runs in order |
+|---|---|
+| `commit-review` | verify the draft snapshot has not drifted (I2) → copy draft→review → apply-edits and archive → `--verify` landing → copy review→final → `verify-chunk --strict-warn` → write both snapshots binding the list hash → self-verify |
+| `amend` | check review==final has not drifted → apply an **incremental** list to **review only** (archived as `__002`/`__003`…) → `--verify` → copy review→final (I1 holds by construction) → `verify-chunk --strict-warn` → **append** an `[amend]` pair (the original review record is never overwritten) |
+
+`K` (edits adopted) is now counted from the TSV's own non-comment lines, so **it is no longer self-reported**. `--strict-warn` makes an unadjudicated WARN stop the commit too (pass `--allow-warn` after adjudicating), so nothing has to parse Chinese output to guess whether a WARN exists.
+
+**An amend list MUST be incremental** (based on the review file as it is now, not a full replacement written against the draft) — apply-edits' uniqueness precheck rejects a draft-based list automatically, because those old_strings no longer exist in the review file. That is the mechanism that makes a chunk-005-style full-replacement `__002` **impossible to create again**.
+
+#### I6 is now an incremental-chain replay (v2.9)
+
+**The old rule's disease**: it took one archived list and asked, item by item, whether its new_string was still present in the final. That fights every later change — as soon as a scan patches the same line, or a 回改 touches it, the old new_string is gone and I6 reports a false failure. Measured on chunk-005, that is what pushed the agent to **bypass apply-edits, edit the file by hand and rewrite the archived TSV to satisfy the ledger** (it happened not to blow up that time).
+
+**The new rule**: start from the I2-verified draft, **replay every bound list in order in memory**, and require the resulting SHA-256 to equal the final's.
+
+- The same line changed ten times produces **zero false positives** (L23 A→B then B→C replays to exactly C)
+- Any edit that bypassed apply-edits **cannot match**, and fails
+- A 回改 just hangs one more incremental list on the chain tail, so **I4/I6 never disappear**
+
+Replay reuses apply-edits' `load_edits`/`apply_one` through `importlib` — **re-implementing the replacement logic would make the replayed bytes differ from the written bytes (newline handling, BOM, offset arithmetic) and produce false FAILs with no tampering at all.**
+
+**Three kinds of chunk, three rules**:
+
+| Chunk | Rule |
+|---|---|
+| New-flow (note carries `[commit]`/`[amend]`) | **Strict**: fetch the lists by the `findings_sha256` bound in the ledger, in order, and any un-accounted review archive in `edits-archive/` is a FAIL (catches both a privately added archive and an edited one) |
+| Historical | **Adaptive**: A (full chain in order) → B (last list only) → B+ (each suffix starting later). Measured on the real disk, 12 of 16 chunks are chains, 4 hold a full-replacement `__002`, and one of those has an increment after it. Only when every combination fails does it fall back to the static landed check — which is the only thing that works for archives that are alternative candidates rather than a chain (oz chunk-032 holds `__001__review.tsv` plus seven `_edits032*.tsv` that all edit the same lines, so no two can be replayed in order) |
+| No archive (early oz) | **Skipped**, not failed |
+
+**All seven books verify FAIL 0.**
+
+#### I3 / I4 must not read latest(review) (pitfalls fixed in v2.9)
+
+Once amend appends a second review row, `latest(review)` IS the amend: its `findings` is empty → **I3 is silently skipped**; its `edits=1` → the I4 heuristic `n > max(edits*4, 40)` **fires a false WARN** on a 45-line initial review.
+
+Correct rule: **I3 reads the FIRST review after the draft, I4 sums edits across all review rows of the chunk, I2 still uses the latest.**
 
 **The six invariants**:
 
@@ -468,18 +524,16 @@ Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Con
 |---|---|---|
 | **I1** | final == review byte-for-byte | The final was not copied from the review file |
 | **I2** | The draft file still hashes to its latest snapshot | **The draft was rewritten/regenerated after being sent for review** (chunk 013) |
-| **I3** | `findings > 0` requires `draft != review` | Findings were reported but nothing changed |
-| **I4** | `edits > 0` requires at least one changed line | Edits were claimed but the final did not change |
+| **I3** | `findings > 0` requires `draft != review` (reads the **first** review) | Findings were reported but nothing changed |
+| **I4** | total `edits > 0` requires at least one changed line | Edits were claimed but the final did not change |
 | **I5** | prev is continuous and every rowhash recomputes | The ledger was edited, deleted or inserted into |
-| **I6** | When a list was bound, every item in it must have landed | **Partial landing** (26 findings, 23 landed) |
+| **I6** | Replaying the bound lists from the draft must reproduce the final byte-for-byte | **Edits that bypassed the tool / partial landing** (26 findings, 23 landed) |
 
-**Why I6 is necessary**: I3 and I4 are structurally too coarse. If the review found 5 items and only 1 landed, `draft != review` lets I3 pass and the changed-line count ≥ 1 lets I4 pass — exactly the shape of the oz chunk 020–024 incident (26 findings, 23 landed). Binding the list by SHA-256 and checking it item by item is what closes that hole; the judgement is identical to `apply-edits.py --verify`, so the ledger and the edit tool never disagree.
-
-**Binding the list**: pass `--findings-file` on the review snapshot, pointing at the archived TSV. The script hashes it into the ledger, so **`edits=18` is no longer a self-reported number** — the list is pinned, can be looked up later, and cannot be quietly swapped. If verify later cannot find a file with that hash in `edits-archive/`, it reports a WARN. An old ledger without this column is read normally; run `migrate` once to upgrade it.
+**Why I6 is necessary**: I3 and I4 are structurally too coarse. If the review found 5 items and only 1 landed, `draft != review` lets I3 pass and the changed-line count ≥ 1 lets I4 pass — exactly the shape of the oz chunk 020–024 incident. Replay turns "do the list and the final agree" into a hash equality, which is what actually closes that hole.
 
 **A baseline is not a real-time anchor**: `baseline` records state "these files look like this NOW", not "the pipeline ran like this THEN". `verify --all` lists which chunks have only post-hoc baselines, because **I2 has no protective power over them** — the 45 baseline rows in oz all carry the same timestamp, which is the proof they were written after the fact.
 
-**Rules**: never hand-edit `hashes.tsv` (any edit breaks I5); a redone draft requires a new draft snapshot with a `--note` explaining why — **that is leaving a trail, not washing it away**, and the ledger keeps both draft records; `verify --all` must run every 10 chunks and before export, and must report FAIL 0.
+**Rules**: never hand-edit `hashes.tsv` or `edits-archive/` (any edit breaks I5 / I6); a redone draft requires a new draft snapshot with a `--note` explaining why — **that is leaving a trail, not washing it away**, and the ledger keeps both draft records; `verify --all` must run every 10 chunks and before export, and must report FAIL 0.
 
 **Why there is no human gate on redoing a draft**: a manual confirmation would interrupt the unattended goal loop, and what actually needs preventing is the **consequence** (edits claimed but not landed), not the **action**. I6's item-by-item check is what guards the consequence — it is more effective than forbidding the action, and it does not interrupt anything.
 
@@ -502,6 +556,14 @@ Concatenates all `translations/chunk-NNN.txt` into `translations/_full.txt`. Con
 | **E decisions.log** | Presence and field count (format only, never content) |
 
 **Glued headings (new in v2.4)**: memory.md accumulates `## Chunk NNN` glued to the tail of the previous line when an append forgets its leading newline (oz has 15, storydeal 3). Nothing is lost — append-only holds — but machine parsing skips those chunks, **including this lint's own section statistics**, so a "progress is missing a chunk" warning may be a false alarm. The lint reports them explicitly. Headings that are not at line start but are a different level (statusgame's `### Chunk NNN`) are that book's own convention, not a defect.
+
+**Ledger note column by column count (fixed in v2.8)**: the `baseline-only` detection reads the note column, whose position depends on the ledger format — **11-column legacy (oz) has it at `r[8]`, 12-column (with `findings_sha256`) at `r[9]`**. The old code was `r[8] if len(r) > 8 else r[9]`, and `len(r) > 8` holds for both formats, so it always took `r[8]`: 11 columns happens to be right, **12 columns read `findings_sha256` instead of note and baseline detection silently stopped working on new ledgers**. The fix branches on column count:
+
+```python
+notes = [r[9] if len(r) >= 12 else (r[8] if len(r) > 8 else "") for r in c_rows]
+```
+
+Crash reproduction: on a 12-column row the old code got `'FSHA'` (baseline recognised: False — missed), the new code gets `'baseline(post-hoc)'` (True); on an 11-column row both are right. The new book's ledger was never misjudged only because a hash happens not to contain the string "baseline" — **the bug was always there, it just never fired**.
 
 **Three levels, and why**: the books here span a long time — oz has full reports and a ledger, storyscience uses four-column tables, and nwtrs / storydeal / how-to-devalue have no reports.md at all because they predate the mechanism. Mixing "historical legacy" with "the pipeline actually skipped a step" would bury real problems under a flood of false FAILs on old books. So:
 
@@ -540,8 +602,12 @@ Before changing the protocol or the scripts, read **[MAINTAINING.md](MAINTAINING
 - Prefix headings must be indented by exactly 16 spaces, and line endings must be uniformly LF
 - YAML validation must use DSH's own schema (plain js-yaml fails on `!!js` tags)
 - The discipline for protocol edits: back up → diff-review the deleted lines → validate → sync both READMEs → bump the version
+- **Check a new hard rule against the existing ones before adding it** — v2.7's first draft wrote `Leave NO _tmp_*.py, ever.`, which clashes head-on with Editing discipline's "throwaway scripts are fine and expected"; only the self-check caught it
+- **The `applyPatch: false` lock on `tool-fs`** — official `apply_patch` is enabled by `dsh-base` and the Web `standard` preset (the default is false, but base turns it on); this preset states false explicitly so an upgrade cannot bring it into a translation session carrying its "prefer me" system guidance. See MAINTAINING.md §4b
 
-This file is deliberately **not named `AGENTS.md`**: DSH's `agent-instructions` collects `AGENTS.md` / `CLAUDE.md` from the working directory upwards, and this package sits under a different parent than the translation workspace — putting it in the workspace would pollute every session there (book translation, and anything else you do in that directory).
+The change history lives in **[CHANGELOG.md](CHANGELOG.md)** — it records *when* something changed, *what real problem triggered it* and *how it was verified*, complementing `MAINTAINING.md` (the rules) along the time axis.
+
+Both files are deliberately **not named `AGENTS.md`**: DSH's `agent-instructions` collects `AGENTS.md` / `CLAUDE.md` from the working directory upwards, and this package sits under a different parent than the translation workspace — putting one in the workspace would pollute every session there (book translation, and anything else you do in that directory). They are **not auto-loaded**; read them deliberately before editing the protocol.
 
 ## License
 

@@ -183,6 +183,13 @@ def apply_one(text: str, old: str, new: str, occ: str) -> tuple:
 
     occ=="" → 只替换唯一那一处；"all" → 全部；数字 → 只替换第 k 处。
     用偏移拼接而非 str.replace，避免 order-of-application 造成的索引漂移。
+
+    【2026-12-28】本函数与 load_edits() 是 hash-ledger.py 内存回放的**唯一入口**：
+    回放必须复用它们，而不是自己重写一遍替换逻辑——否则"回放算出的字节"与
+    "落盘写回的字节"会因细节差异（换行、BOM、偏移算法）而对不上，
+    回放校验就会在毫无篡改的情况下报假 FAIL。
+    落盘口径见 main()：读 target.read_text(encoding="utf-8")，
+    写 target.write_text(t, encoding="utf-8", newline="")。
     """
     offs = find_all(text, old)
     if occ == "all":
@@ -190,6 +197,30 @@ def apply_one(text: str, old: str, new: str, occ: str) -> tuple:
     k = int(occ) if occ else 1          # 留空 = 唯一那一处（预检已保证恰好 1 次）
     i = offs[k - 1]
     return text[:i] + new + text[i + len(old):], 1
+
+
+def replay_tsv(text: str, tsv_path: Path) -> tuple:
+    """把一份 TSV 在内存里重放到 text 上，返回 (新文本, 失败原因)。
+
+    与落盘流程同源（load_edits + apply_one），因此"重放结果"与"实际写回"字节一致。
+    预检口径与 main() 相同：occ=="" 要求恰好 1 处，"all" 要求至少 1 处，
+    数字 k 要求至少 k 处；任何一条不满足就中止并返回原因（不修改 text）。
+    供 hash-ledger.py 的增量链回放调用。
+    """
+    edits = load_edits(tsv_path)
+    t = text
+    for i, (old, new, note, occ, _mn) in enumerate(edits, 1):
+        cnt = t.count(old)
+        if occ == "":
+            need_ok, expect = (cnt == 1), "1 次"
+        elif occ == "all":
+            need_ok, expect = (cnt >= 1), "至少 1 次"
+        else:
+            need_ok, expect = (cnt >= int(occ)), f"至少 {occ} 次"
+        if not need_ok:
+            return None, f"#{i}({note}) 旧串出现 {cnt} 次，预期 {expect}"
+        t, _ = apply_one(t, old, new, occ)
+    return t, ""
 
 
 def fix_quotes(text: str) -> tuple[str, int, int]:
@@ -215,15 +246,22 @@ def fix_quotes(text: str) -> tuple[str, int, int]:
     return new, n, new.count("\u0022")
 
 
-def archive_tsv(target: Path, tsv_path: Path) -> Path | None:
+def archive_tsv(target: Path, tsv_path: Path, allow_final: bool = False) -> Path | None:
     """把成功应用的 TSV 归档到 books/<slug>/edits-archive/，返回归档路径。
 
     归档名规则（沿用 oz 已有的命名体例）：
-        chunk-NNN__<序号>__<stage>.tsv
-    序号取该块该阶段已有归档数 + 1；stage 由目标文件名推断：
-        chunk-NNN.txt          → draft
-        chunk-NNN.review.txt   → review
-        translations/ 下同名    → final
+        chunk-NNN__<序号>__review.tsv
+
+    【2026-12-28 收紧】只归档 review 阶段的清单——draft 与 final 都不再归档。
+    实测 write-your-novel 硬盘上已经堆出 12 个 `chunk-000__NNN__final.tsv`
+    和若干 `__draft.tsv`：那些清单对回放毫无意义（回放只吃 review 链），
+    却让 edits-archive/ 变成噪音，也让人分不清哪一份才是真正的审校清单。
+    - draft（temptranslations/chunk-NNN.txt）：草稿期自修，之后才生成 draft 快照，
+      归档它只是留下一个当时就被覆盖的中间态。
+    - final（translations/chunk-NNN.txt）：定稿后的一切修改应走 hash-ledger.py amend，
+      它只对 review 文件跑 apply-edits 再复制到 final，所以不该出现 __final.tsv。
+      直接对 translations/ 跑本脚本仍被允许（回改的既有流程依赖它），但默认
+      **不归档**并给出警告；确实需要时传 --archive-final 放行。
 
     找不到 books/<slug>/ 结构时（非标准布局）静默跳过——归档是增强，不是硬门槛，
     绝不能因为它失败而让一次成功的编辑报失败。
@@ -244,7 +282,18 @@ def archive_tsv(target: Path, tsv_path: Path) -> Path | None:
         slug = parts[bi + 1]
         if slug in ("chunks", "temptranslations", "translations"):
             return None
-        stage = "review" if is_review else ("final" if "translations" in parts[bi + 2:bi + 3] else "draft")
+        is_final = (not is_review) and ("translations" in parts[bi + 2:bi + 3])
+        if is_final and not allow_final:
+            print("  ⚠ 直接对 translations/ 跑 apply-edits：本次清单**不归档**。")
+            print("    定稿后的修改应统一走 hash-ledger.py amend（它只改 review，")
+            print("    再自动复制到 final），否则 edits-archive/ 会堆出无用的 __final.tsv，")
+            print("    而回放链只吃 __review.tsv。确需归档请显式传 --archive-final。")
+            return None
+        if not is_review and not is_final:
+            print("  （草稿期自修：清单不归档——草稿快照在它之后才生成，"
+                  "归档一个当时就被覆盖的中间态没有意义）")
+            return None
+        stage = "review"
         adir = target.resolve().parents[1] / "edits-archive"
         adir.mkdir(parents=True, exist_ok=True)
         existing = sorted(adir.glob(f"chunk-{chunk}__*__{stage}.tsv"))
@@ -323,7 +372,7 @@ def main() -> int:
     except Exception:
         pass
 
-    # 用法 1: python apply-edits.py <target_file> <edits_tsv>
+    # 用法 1: python apply-edits.py <target_file> <edits_tsv> [--archive-final]
     # 用法 2: python apply-edits.py <target_file> --fix-quotes
     # 用法 3: python apply-edits.py <target_file> --verify <edits_tsv>
     if len(sys.argv) == 4 and sys.argv[2] == "--verify":
@@ -337,11 +386,19 @@ def main() -> int:
             return 2
         return 0 if verify_landed(target, tsv) == 0 else 1
 
+    allow_final = False
+    argv = [a for a in sys.argv[1:] if a != "--archive-final"]
+    if len(argv) != len(sys.argv[1:]):
+        allow_final = True
+    sys.argv = [sys.argv[0]] + argv
+
     if len(sys.argv) != 3:
         print("用法:")
         print("  python apply-edits.py <target_file> <edits_tsv>")
+        print("  python apply-edits.py <target_file> <edits_tsv> --archive-final")
         print("  python apply-edits.py <target_file> --fix-quotes")
         print("  python apply-edits.py <target_file> --verify <edits_tsv>")
+        print("说明：只有 review 阶段的清单会被归档；直接对 translations/ 跑默认不归档。")
         return 2
 
     target = Path(sys.argv[1])
@@ -497,7 +554,7 @@ def main() -> int:
     # 没有任何归档——账本里那句 "edits=18 findings=18" 因此只是自称，无法反查
     # "第 7 条到底改了没"。归档让清单与成品同寿命，账本才可能用哈希把它钉住
     # （见 hash-ledger.py 的 findings_sha256 列）。
-    archived = archive_tsv(target, tsv)
+    archived = archive_tsv(target, tsv, allow_final=allow_final)
     if archived:
         print(f"  已归档清单：{archived}")
     return 0
