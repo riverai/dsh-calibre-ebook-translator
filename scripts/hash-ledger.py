@@ -567,12 +567,20 @@ def verify_chunk(root: Path, slug: str, chunk: str, rows: list,
 
     if first_rev is not None:
         findings = _int_or_none(first_rev.get("findings"))
-        if findings is not None and findings > 0:
+        first_edits = _int_or_none(first_rev.get("edits"))
+        # 2026-12-28 dynamite-scene 补丁（经用户授权修工作区脚本）：
+        # 协议明文规定“K 是采纳数不是指标，F 大而 K 小（乃至 K=0 全部驳回）完全正常”。
+        # 旧 I3 只看 findings(F)>0，导致 F>0 而 K=0 全驳回时 draft==review 被误判 FAIL。
+        # 修正为：仅当初审实际声称采纳了编辑（first_edits>0）却零字节改动时才判 I3 失败；
+        # F>0 而 K=0 属于合法全驳回，记 INFO 供审计查看，不计 FAIL。
+        if first_edits is not None and first_edits > 0:
             dr, rv = snap["draft"], first_rev
             if dr is not None and dr["sha256"] == rv["sha256"]:
                 fails.append(
-                    f"I3 失败：chunk-{chunk} 审校报告 {findings} 条发现，"
+                    f"I3 失败：chunk-{chunk} 初审声称采纳 {first_edits} 条编辑（审校发现 {findings} 条），"
                     f"但初审稿与草稿字节完全相同（改动未落地或草稿被重生成）")
+        elif findings is not None and findings > 0:
+            infos.append(f"chunk-{chunk} I3 说明：初审审校发现 {findings} 条，采纳 0 条（全部驳回），draft 与初审 review 一致，属合法状态")
 
     total_edits = 0
     for r in rev_all:

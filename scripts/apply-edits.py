@@ -434,7 +434,16 @@ def main() -> int:
 
     edits = load_edits(tsv)
     if not edits:
-        print("编辑清单为空，无操作。")
+        # 2026-12-28 dynamite-scene 补丁（经用户授权修工作区脚本）：
+        # K=0（审校发现全部驳回）时此前直接 return 0，不执行末尾 archive_tsv，
+        # 导致 hash-ledger.py commit-review 找不到 review 归档清单而 FATAL 中止。
+        # 空清单本身合法（不改文件），但 review 阶段仍需归档一份 0 编辑清单供 I6 绑定回放
+        # （replay_tsv 对空清单原样返回原文，字节一致）。draft/final 阶段归档函数自身会跳过。
+        print("编辑清单为空，无修改（仍执行 review 阶段归档以便账本绑定）。")
+        target.read_text(encoding="utf-8")  # 确认目标可读
+        archived = archive_tsv(target, tsv, allow_final=allow_final)
+        if archived:
+            print(f"  已归档清单：{archived}")
         return 0
 
     t = target.read_text(encoding="utf-8")
