@@ -76,7 +76,7 @@ def main() -> int:
         text = text.rstrip("\n")
         parts.append(text)
 
-    separator = "" if args.no_blank_between else "\n"
+    separator = "\n" if args.no_blank_between else "\n\n"
     full = separator.join(parts) + "\n"
 
     out_path = trans_dir / args.output

@@ -335,8 +335,16 @@ def verify_landed(target: Path, tsv_path: Path) -> int:
         has_old = old in t
         has_new = new in t
         declared = bool(must_not)          # 第 5 列非空 = 调用方明确要求旧写法消失
+        # 2026-12-28 dynamite-scene 补丁（apply-edits 能力升级，已记入 memory）：
+        # 显式指定数字次序 occ="k"（部分替换第 k 处）时，其余处的 old 按设计本就该保留；
+        # 旧逻辑无视 _occ 一律因 has_old 报 SUSPECT，导致“整行恰好是另一行长句子串”时
+        # 任何取自该行的非空 old_string 都永远无法通过 --verify（chunk-000 L175 实测）。
+        # 对数字次序替换，只要 has_new 为真且未触发 must_not，即判 LANDED。
+        is_indexed_partial = _occ.strip().isdigit()
         if not has_new:
             status, n_missing = "NOT LANDED", n_missing + 1
+        elif is_indexed_partial and not declared:
+            status, n_ok = "LANDED    ", n_ok + 1
         elif has_old and declared:
             # 声明了 must_not 却仍存在 → 不是"可能"，是确定没落地干净
             status, n_missing = "NOT LANDED", n_missing + 1
